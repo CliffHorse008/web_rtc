@@ -2,6 +2,14 @@
 #include <stdio.h>
 #include <string.h>
 
+static void on_log(const rtc_log_record_t *record, void *user_data)
+{
+    int *version_logged = user_data;
+    if (record->session_id == 0 && record->level == RTC_LOG_INFO &&
+        !strcmp(record->module, "context") && strstr(record->message, "version=" RTC_VERSION))
+        *version_logged = 1;
+}
+
 static void on_description(rtc_session_t *session, rtc_sdp_type_t type,
                            const char *sdp, void *user_data)
 {
@@ -29,6 +37,10 @@ int main(void)
 
     context = rtc_context_create(&context_config);
     if (!context) return 1;
+    int version_logged = 0;
+    if (strcmp(rtc_get_version(), RTC_VERSION) ||
+        rtc_context_set_log_callback(context, RTC_LOG_INFO, on_log, &version_logged) != RTC_OK ||
+        !version_logged) return 1;
     source_config.source_id = "camera-front";
     source_config.source_name = "前置摄像头";
     source_config.format.media_type = RTC_MEDIA_VIDEO;

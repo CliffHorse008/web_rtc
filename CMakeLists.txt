@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
-project(web_rtc C)
+
+# 公共头文件同时供 CMake 和直接移植使用，版本号只在头文件维护。
+set(RTC_PUBLIC_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/include/rtc/rtc.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RTC_PUBLIC_HEADER}")
+file(STRINGS "${RTC_PUBLIC_HEADER}" RTC_VERSION_DEFINITION REGEX "^#define RTC_VERSION \"[0-9]+[.][0-9]+[.][0-9]+\"$")
+string(REGEX MATCH "[0-9]+[.][0-9]+[.][0-9]+" WEB_RTC_VERSION "${RTC_VERSION_DEFINITION}")
+project(web_rtc VERSION "${WEB_RTC_VERSION}" LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

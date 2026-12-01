@@ -6,6 +6,8 @@
 
 ## 构建和测试
 
+公共头文件的 `RTC_VERSION` 提供编译时版本号。调用 `rtc_get_version()` 可查看实际链接的库版本。注册 INFO 或 DEBUG 日志回调时，库会输出 `version=` 字段，方便移植联调。
+
 ```sh
 cmake -S . -B build -DCMAKE_C_FLAGS='-Wall -Wextra -Werror'
 cmake --build build

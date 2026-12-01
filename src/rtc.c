@@ -49,6 +49,11 @@ static void drain_wakeup_fd(int fd)
     }
 }
 
+const char *rtc_get_version(void)
+{
+    return RTC_VERSION;
+}
+
 rtc_context_t *rtc_context_create(const rtc_context_config_t *config)
 {
     rtc_context_t *context = calloc(1, sizeof(*context));

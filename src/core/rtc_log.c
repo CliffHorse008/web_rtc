@@ -21,6 +21,7 @@ int rtc_context_set_log_callback(rtc_context_t *context, rtc_log_level_t level,
     context->log_level = level;
     context->log_callback = callback;
     context->log_user_data = callback ? user_data : NULL;
+    if (callback) rtc_log_write(context, 0, RTC_LOG_INFO, "context", "库版本 version=%s", rtc_get_version());
     return RTC_OK;
 }
 

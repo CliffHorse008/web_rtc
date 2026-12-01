@@ -4,9 +4,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* 头文件对应的库版本，格式为主版本.次版本.修订版本。 */
+#define RTC_VERSION "0.1.0"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* 查询实际链接的库版本。返回的字符串具有静态生命周期，由库持有。 */
+const char *rtc_get_version(void);
 
 /* 不透明对象。调用方只能通过本文件声明的函数访问对象。 */
 typedef struct rtc_context rtc_context_t;
@@ -285,6 +291,7 @@ void rtc_context_destroy(rtc_context_t *context);
 
 /* 在 Context 所在线程注册或替换日志接收器，callback 为 NULL 时注销。
  * 默认关闭。user_data 由宿主持有至注销。回调应尽快返回，避免重入库。
+ * 注册 INFO 或 DEBUG 回调时同步输出一条库版本日志。
  * 传入无效级别返回 RTC_EINVAL，保留原配置。 */
 int rtc_context_set_log_callback(rtc_context_t *context, rtc_log_level_t level,
                                  rtc_log_cb callback, void *user_data);
