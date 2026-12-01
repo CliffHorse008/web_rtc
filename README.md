@@ -14,7 +14,31 @@ ctest --test-dir build --output-on-failure
 
 ## 本地 coturn
 
-设备通过 `rtc_context_set_ice_servers()` 配置 IPv4 STUN/TURN UDP 服务，收到映射或 relay 后由 `on_local_candidate` 回调上报 `srflx` 或 `relay`。已用本地 coturn 验证设备主动 Allocate、接收端申请 relay、设备 NAT 出流和 Host 直连，均可解码 H.264 首帧。部署及复现步骤见 [coturn 联调说明](tests/coturn/README.md)。
+设备通过 `rtc_context_set_ice_servers()` 配置 IPv4 STUN/UDP 和 TURN 服务，收到映射或 relay 后由 `on_local_candidate` 回调上报 `srflx` 或 `relay`。已用本地 coturn 验证设备主动 Allocate、接收端申请 relay、设备 NAT 出流和 Host 直连，均可解码 H.264 首帧。部署及复现步骤见 [coturn 联调说明](tests/coturn/README.md)。
+
+## 通过 TCP 发送码流
+
+- **ICE-TCP 直连**。创建会话时把 `rtc_session_config_t.direct_tcp` 设为 `RTC_ICE_TCP_ACTIVE`（设备发起连接）或 `RTC_ICE_TCP_PASSIVE`（设备监听）。对端配置互补角色并交换 TCP 候选。设备在同一条连接上完成 ICE 认证、提名和 RFC 4571 RTP 传输。
+- **TURN/TCP 中继**。将服务器配置为 `RTC_ICE_SERVER_TURN` 和 `RTC_ICE_TRANSPORT_TCP`，通过凭证回调提供用户名与密码。要强制设备出口走 TCP，请选择该服务器，保持 `direct_tcp` 为零，并设置 `ice_policy = RTC_ICE_POLICY_RELAY`。设备与 coturn 间的媒体走 TCP，coturn 向对端提供 UDP relay。
+- 两种模式都通过 `rtc_source_push_frame()` 输入编码帧，并持续驱动 Context 的 epoll。两种模式已验证明文及 DTLS-SRTP 的 H.264 首帧。ICE-TCP 加密验收在接收侧使用 RFC 4571 测试适配器。
+
+## 发送加密媒体
+
+创建会话时设置 `security_mode = RTC_SECURITY_DTLS_SRTP`。宿主通过可信信令交换 SDP 与候选，持续驱动 epoll。库按 Context 复用自签 P-256 证书，提名后按协商角色执行 DTLS 1.2，校验对端 SHA-256 指纹并派生 SRTP 密钥。状态进入 `RTC_SESSION_CONNECTED` 后即可向选定轨道投帧。当前支持 AES128_CM_HMAC_SHA1_80 的 RTP 收发与 SRTCP 接收。设备主动发送 SRTCP 报告和外部密钥注入仍待实现。
+
+`RTC_ENABLE_DTLS` 和 `RTC_ENABLE_TURN` 默认开启。配置 CMake 时可独立设为 `OFF`；裁掉 DTLS 后，创建 DTLS-SRTP 会话会返回 NULL。设备端只使用仓库内裁剪的 mbedTLS。标准接收端解码测试见 [联调说明](tests/coturn/README.md)。
+
+## 将收到的包交给宿主
+
+创建 Session 时将 `rtc_callbacks_t` 零初始化，再按需设置以下回调。已有宿主应使用更新后的头文件重新编译。
+
+| 回调 | 上层收到的内容 |
+|---|---|
+| `on_rtp_packet` | 每个入站 RTP 包的媒体类型、编码、远端 SSRC 和完整明文包，保留 CSRC、扩展与填充。宿主自行解包、组帧或转发 |
+| `on_rtcp_packet` | 整个 RTCP 数据报，复合包一起交付，宿主可读取接收报告等反馈 |
+| `on_need_keyframe` | 对端 PLI 指向的本地视频 Track，宿主据此通知对应编码器产生关键帧 |
+
+注册 RTP 回调后，设备在所选轨道上协商接收方向。只推流的宿主可保持该回调为空。接收回调在 Context 事件线程同步执行，异步处理须先复制数据。加密会话仅交付通过认证与防重放检查的包。
 
 ## 对外入口
 

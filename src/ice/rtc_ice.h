@@ -9,6 +9,7 @@ ssize_t rtc_ice_send(rtc_session_t *s, const struct sockaddr_in *peer, const uin
                      size_t size, int relay);
 void rtc_ice_handle_peer(rtc_session_t *s, const struct sockaddr_in *peer, uint8_t *data,
                          size_t size, int relay);
+void rtc_ice_media_ready(rtc_session_t *session);
 void rtc_ice_use_relay(rtc_session_t *s);
 int rtc_ice_prepare(rtc_session_t *session);
 int rtc_ice_gather_host_candidates(rtc_session_t *session);

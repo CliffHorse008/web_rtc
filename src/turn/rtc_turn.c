@@ -1,6 +1,8 @@
 #include "turn/rtc_turn.h"
+#include "core/rtc_tcp.h"
 #include "turn/rtc_turn_wire.h"
 #include "ice/rtc_ice.h"
+#include "security/rtc_dtls.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -18,6 +20,7 @@ struct rtc_turn {
     struct sockaddr_in server, relay, bound_peer, binding_peer;
     struct turn_auth auth;
     char password[513];
+    struct rtc_tcp *tcp;
     int timer;
     uint16_t channel, binding_channel;
     unsigned method, attempts, challenges;
@@ -34,14 +37,15 @@ static int same_peer(const struct sockaddr_in *a, const struct sockaddr_in *b)
 
 void rtc_turn_configure(rtc_context_t *ctx)
 {
-    /* 每个会话使用一个分配。配置阶段选择优先级最高的可解析 UDP 服务。 */
+    /* 每个会话使用一个分配。配置阶段选择优先级最高的可解析 IPv4 服务。 */
     ctx->turn_server.sin_family = 0;
     for (size_t i = 0; i < ctx->ice_server_count; ++i) {
         rtc_ice_server_t *server = &ctx->ice_servers[i];
-        if (server->type != RTC_ICE_SERVER_TURN || server->transport != RTC_ICE_TRANSPORT_UDP ||
+        if (server->type != RTC_ICE_SERVER_TURN || (server->transport != RTC_ICE_TRANSPORT_UDP &&
+                                                    server->transport != RTC_ICE_TRANSPORT_TCP) ||
             (ctx->turn_server.sin_family && server->priority <= ctx->ice_servers[ctx->turn_server_index].priority))
             continue;
-        struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_DGRAM}, *list;
+        struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = server->transport == RTC_ICE_TRANSPORT_TCP ? SOCK_STREAM : SOCK_DGRAM}, *list;
         int rc = getaddrinfo(server->host, NULL, &hints, &list);
         if (rc) {
             rtc_log_write(ctx, 0, RTC_LOG_WARN, "turn", "域名解析失败 host=%s rc=%d", server->host, rc);
@@ -57,6 +61,10 @@ void rtc_turn_configure(rtc_context_t *ctx)
 static int transmit(rtc_session_t *s)
 {
     struct rtc_turn *t = s->turn;
+    if (t->tcp) {
+        struct iovec iov = {t->request, t->request_len};
+        return rtc_tcp_write(t->tcp, &iov, 1) ? RTC_EIO : RTC_OK;
+    }
     return sendto(s->ice_fd, t->request, t->request_len, 0, (struct sockaddr *)&t->server,
                   sizeof(t->server)) == (ssize_t)t->request_len ? RTC_OK : RTC_EIO;
 }
@@ -71,6 +79,7 @@ void rtc_turn_close(rtc_session_t *s)
         int rc = transmit(s);
         RTC_SESSION_LOG(s, rc ? RTC_LOG_WARN : RTC_LOG_DEBUG, "turn", "释放分配 Refresh lifetime=0 rc=%d", rc);
     }
+    rtc_tcp_close(t->tcp);
     if (t->timer >= 0) close(t->timer);
     mbedtls_platform_zeroize(t, sizeof(*t));
     free(t);
@@ -82,7 +91,8 @@ static void failed(rtc_session_t *s, const char *reason)
     RTC_SESSION_LOG(s, RTC_LOG_WARN, "turn", "%s method=%u attempts=%u",
                     reason, s->turn->method, s->turn->attempts);
     rtc_turn_close(s);
-    if (s->relay_check) {
+    if (s->relay_check || s->config.ice_policy == RTC_ICE_POLICY_RELAY) {
+        rtc_dtls_close(s);
         rtc_ice_cancel_check(s);
         rtc_session_transition(s, RTC_SESSION_FAILED, reason);
     }
@@ -101,7 +111,9 @@ static int send_attempt(rtc_session_t *s)
     uint64_t now = rtc_now_ms();
     if (now >= t->deadline) return RTC_ETIMEOUT;
     int rc = transmit(s);
-    if (rc && errno != EAGAIN && errno != EINTR) return rc;
+    if (rc && (t->tcp || (errno != EAGAIN && errno != EINTR))) return rc;
+    /* TCP 保证可靠投递，控制事务只等待截止时间。 */
+    if (t->tcp) { ++t->attempts; return arm(s, t->deadline); }
     t->retry_at = now + (500u << (t->attempts < 3 ? t->attempts : 3));
     ++t->attempts;
     RTC_SESSION_LOG(s, RTC_LOG_DEBUG, "turn", "控制事务 method=%u attempt=%u", t->method, t->attempts);
@@ -150,6 +162,11 @@ void rtc_turn_start(rtc_session_t *s)
         (expiry && expiry <= now)) {
         failed(s, "TURN 凭证不可用");
         return;
+    }
+    if (ctx->ice_servers[ctx->turn_server_index].transport == RTC_ICE_TRANSPORT_TCP) {
+        t->tcp = rtc_tcp_open(s, &t->server, RTC_TCP_TURN);
+        if (!t->tcp) { failed(s, "建立 TURN/TCP 连接失败"); return; }
+        RTC_SESSION_LOG(s, RTC_LOG_DEBUG, "turn", "开始 TCP 连接 port=%u", ntohs(t->server.sin_port));
     }
     t->timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     struct epoll_event event = {.events = EPOLLIN, .data.u64 = rtc_event_tag(s->id, RTC_EVENT_TURN)};
@@ -201,7 +218,7 @@ void rtc_turn_tick(rtc_session_t *s)
 
 int rtc_turn_from_server(rtc_session_t *s, const struct sockaddr_in *peer)
 {
-    return s->turn && same_peer(&s->turn->server, peer);
+    return s->turn && !s->turn->tcp && same_peer(&s->turn->server, peer);
 }
 
 ssize_t rtc_turn_send(rtc_session_t *s, const struct sockaddr_in *peer, const uint8_t *data, size_t size)
@@ -213,6 +230,11 @@ ssize_t rtc_turn_send(rtc_session_t *s, const struct sockaddr_in *peer, const ui
     }
     uint16_t header[] = {htons(t->channel), htons((uint16_t)size)};
     struct iovec vectors[] = {{header, sizeof(header)}, {(void *)data, size}};
+    if (t->tcp) {
+        static const uint8_t pad[3] = {0};
+        struct iovec framed[] = {vectors[0], vectors[1], {(void *)pad, (4 - size % 4) % 4}};
+        return rtc_tcp_write(t->tcp, framed, 3) ? -1 : (ssize_t)size;
+    }
     struct msghdr msg = {.msg_name = &t->server, .msg_namelen = sizeof(t->server),
                          .msg_iov = vectors, .msg_iovlen = 2};
     return sendmsg(s->ice_fd, &msg, 0) == (ssize_t)(size + 4) ? (ssize_t)size : -1;
@@ -270,14 +292,11 @@ void rtc_turn_receive(rtc_session_t *s, uint8_t *packet, size_t length)
             if (!res.relay.sin_port || !res.relay.sin_addr.s_addr || !m.has_mapped_address ||
                 m.mapped_address_family != 1 || !m.mapped_port) return;
             t->relay = res.relay;
-            char relay[INET_ADDRSTRLEN], base[INET_ADDRSTRLEN];
-            unsigned base_port = s->ice_port;
+            char relay[INET_ADDRSTRLEN], mapped[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &t->relay.sin_addr, relay, sizeof(relay));
-            /* relay 候选的 related address 必须指向同一 ICE socket 的 Host 基地址。 */
-            if (sscanf(s->host_candidate, "%*s %*u %*s %*u %15s %u", base, &base_port) != 2)
-                strcpy(base, "0.0.0.0");
+            inet_ntop(AF_INET, m.mapped_address, mapped, sizeof(mapped));
             snprintf(candidate, sizeof(candidate), "t%08x 1 UDP 16777215 %s %u typ relay raddr %s rport %u",
-                     ntohl(t->server.sin_addr.s_addr), relay, ntohs(t->relay.sin_port), base, base_port);
+                     ntohl(t->server.sin_addr.s_addr), relay, ntohs(t->relay.sin_port), mapped, m.mapped_port);
         }
     } else {
         t->bound_peer = t->binding_peer;
@@ -297,4 +316,15 @@ void rtc_turn_receive(rtc_session_t *s, uint8_t *packet, size_t length)
     if (method == TURN_CHANNEL_BIND && s->need_relay && s->check_timer_fd >= 0 &&
         same_peer(&t->bound_peer, (struct sockaddr_in *)&s->remote_address))
         rtc_ice_use_relay(s);
+}
+
+
+void rtc_turn_stream_event(rtc_session_t *s, uint32_t events)
+{
+    if (!s->turn || !s->turn->tcp) return;
+    uint8_t *frame;
+    size_t length;
+    int rc = rtc_tcp_event(s->turn->tcp, events, &frame, &length);
+    if (rc < 0) failed(s, "TURN/TCP 连接中断");
+    else if (rc > 0) rtc_turn_receive(s, frame, length);
 }

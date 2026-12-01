@@ -17,6 +17,7 @@ struct peer {
     char *sdp;
     char candidate[256];
     rtc_session_state_t state;
+    unsigned received;
 };
 
 static void description(rtc_session_t *session, rtc_sdp_type_t type,
@@ -43,6 +44,18 @@ static void state(rtc_session_t *session, rtc_session_state_t value, void *user)
 {
     (void)session;
     ((struct peer *)user)->state = value;
+}
+
+static void incoming(rtc_session_t *s, rtc_media_type_t media, rtc_codec_t codec, uint32_t ssrc,
+                     const uint8_t *p, size_t len, void *user)
+{
+    (void)s;
+    uint32_t wire_ssrc;
+    if (len != 16 || media != RTC_MEDIA_VIDEO || codec != RTC_CODEC_H264 ||
+        p[1] != (128 | 96) || memcmp(p + 12, (uint8_t[]){0x65,0x88,0x84,0x21}, 4)) abort();
+    memcpy(&wire_ssrc, p + 8, 4);
+    if (ntohl(wire_ssrc) != ssrc) abort();
+    ++((struct peer *)user)->received;
 }
 
 static void count_timeouts(const rtc_log_record_t *log, void *user)
@@ -98,15 +111,13 @@ int main(void)
 
     config.role = RTC_ROLE_ANSWERER;
     callbacks.user_data = &answerer;
+    callbacks.on_rtp_packet = incoming;
     rtc_session_t *b = rtc_session_create(context, &config, &callbacks);
     CHECK(b && rtc_session_add_source(b, source, &track) == RTC_OK);
     CHECK(rtc_session_add_remote_candidate(b, "v0", 0, offerer.candidate) == RTC_OK);
     CHECK(rtc_session_set_remote_description(b, RTC_SDP_OFFER, offerer.sdp) == RTC_OK);
     CHECK(rtc_session_create_answer(b) == RTC_OK);
-    /* 设备库双方默认都发送，测试接收轨明确设置 recvonly。 */
-    char *direction = strstr(answerer.sdp, "a=inactive");
-    CHECK(direction);
-    memcpy(direction, "a=recvonly", 10);
+    CHECK(strstr(offerer.sdp, "a=sendonly") && strstr(answerer.sdp, "a=recvonly"));
     CHECK(rtc_session_set_remote_description(a, RTC_SDP_ANSWER, answerer.sdp) == RTC_OK);
     CHECK(rtc_session_add_remote_candidate(a, "v0", 0, answerer.candidate) == RTC_OK);
     for (int i = 0; i < 30 && offerer.state != RTC_SESSION_CONNECTED; ++i)
@@ -128,6 +139,9 @@ int main(void)
         CHECK(rtc_context_run_once(context, 50) >= 0);
     CHECK(timeouts == 2 && offerer.state == RTC_SESSION_CONNECTED && answerer.state == RTC_SESSION_CONNECTED);
     CHECK(rtc_source_push_frame(source, &frame) == RTC_OK);
+    for (int i = 0; i < 20 && answerer.received < 2; ++i)
+        CHECK(rtc_context_run_once(context, 20) >= 0);
+    CHECK(answerer.received == 2);
     rtc_session_stats_t stats;
     CHECK(rtc_session_get_stats(a, &stats) == RTC_OK && stats.packets_sent > 0);
     CHECK(rtc_session_get_stats(b, &stats) == RTC_OK && stats.packets_sent == 0);

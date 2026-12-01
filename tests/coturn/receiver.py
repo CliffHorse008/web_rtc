@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 
+from tcp_peer import TcpPeer
 from aioice import Candidate, Connection, TransportPolicy
 from imageio_ffmpeg import get_ffmpeg_exe
 
@@ -56,11 +57,21 @@ async def run(mode, device_pid, workdir):
                     "-preset", "ultrafast", "-f", "h264", str(sample)], check=True)
     expected = pixels(ffmpeg, sample.read_bytes())
     relay = mode == "relay"
-    peer = Connection(ice_controlling=False, use_ipv6=False,
-                      turn_server=("10.77.2.1", 3478) if relay else None,
-                      turn_username="rtc-test", turn_password=os.environ["COTURN_PASSWORD"],
-                      transport_policy=TransportPolicy.RELAY if relay else TransportPolicy.ALL)
-    device_turn = mode == "device-turn"
+    direct_tcp = mode in ("tcp-active", "tcp-passive")
+    device_turn = mode in ("device-turn", "device-turn-tcp")
+    if direct_tcp:
+        peer = TcpPeer(mode == "tcp-active", "10.78.0.2")
+        device_args = ["-", mode]
+    else:
+        peer = Connection(ice_controlling=False, use_ipv6=False,
+                          turn_server=("10.77.2.1", 3478) if relay else None,
+                          turn_username="rtc-test", turn_password=os.environ["COTURN_PASSWORD"],
+                          transport_policy=TransportPolicy.RELAY if relay else TransportPolicy.ALL)
+        device_args = []
+        if device_turn:
+            device_args = ["10.77.2.1", "turn-tcp" if mode == "device-turn-tcp" else "turn"]
+        elif mode == "srflx":
+            device_args = ["10.77.2.2"]
     process = None
     try:
         await peer.gather_candidates()
@@ -70,7 +81,7 @@ async def run(mode, device_pid, workdir):
         remote = candidates[0]
         process = await asyncio.create_subprocess_exec(
             "nsenter", "-t", device_pid, "-n", "build/rtc_device_sender", str(sample),
-            *(["10.77.2.1", "turn"] if device_turn else ["10.77.2.2"] if mode == "srflx" else []),
+            *device_args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         offer = (await process.stdout.readuntil(b"END\n")).decode().splitlines()
         def value(prefix):
@@ -82,7 +93,9 @@ async def run(mode, device_pid, workdir):
             mapped = Candidate.from_sdp((await process.stdout.readline()).decode().strip())
             assert (mapped.type, mapped.host) == (("relay", "10.77.1.1") if device_turn
                                                    else ("srflx", "10.77.2.1")), mapped
-            assert (mapped.related_address, mapped.related_port) == (device.host, device.port)
+            assert mapped.related_address == device.host and mapped.related_port > 0
+            if mode != "device-turn-tcp":
+                assert mapped.related_port == device.port
             device = mapped
         await peer.add_remote_candidate(device)
         await peer.add_remote_candidate(None)

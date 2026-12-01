@@ -1,7 +1,9 @@
 #include "rtc/rtc.h"
 #include "core/rtc_internal.h"
 #include "sdp/rtc_sdp.h"
+#include "security/rtc_dtls.h"
 #include "ice/rtc_ice.h"
+#include "ice/rtc_ice_tcp.h"
 #include "turn/rtc_turn.h"
 #include "ice/rtc_srflx.h"
 
@@ -103,6 +105,7 @@ void rtc_context_destroy(rtc_context_t *context)
     }
     free(context->ice_servers);
     free(context->stun_endpoints);
+    rtc_identity_close(context);
     close(context->wake_fd);
     close(context->epoll_fd);
     free(context);
@@ -133,6 +136,10 @@ int rtc_context_run_once(rtc_context_t *context, int timeout_ms)
         for (rtc_session_t *s = context->sessions; s; s = s->next) {
             if (s->id != (tag >> RTC_EVENT_BITS)) continue;
             switch (tag & ((1u << RTC_EVENT_BITS) - 1)) {
+            case RTC_EVENT_DTLS: rtc_dtls_tick(s); break;
+            case RTC_EVENT_ICE_TCP: rtc_ice_tcp_event(s, events[i].events); break;
+            case RTC_EVENT_ACCEPT: rtc_ice_tcp_accept(s); break;
+            case RTC_EVENT_TURN_TCP: rtc_turn_stream_event(s, events[i].events); break;
             case RTC_EVENT_TURN: rtc_turn_tick(s); break;
             case RTC_EVENT_TIMER: rtc_ice_on_timer(s); break;
             case RTC_EVENT_GATHER: rtc_srflx_retry(s); break;
@@ -315,9 +322,14 @@ rtc_session_t *rtc_session_create(
     const rtc_callbacks_t *callbacks)
 {
     rtc_session_t *session;
-    if (!context || !config || !callbacks || context->last_session_id == (UINT64_MAX >> RTC_EVENT_BITS)) {
+    if (!context || !config || !callbacks || (unsigned)config->direct_tcp > RTC_ICE_TCP_PASSIVE ||
+        (config->direct_tcp && config->ice_policy == RTC_ICE_POLICY_RELAY) ||
+        context->last_session_id == (UINT64_MAX >> RTC_EVENT_BITS)) {
         return NULL;
     }
+#ifndef RTC_ENABLE_DTLS
+    if (config->security_mode == RTC_SECURITY_DTLS_SRTP) return NULL;
+#endif
     session = calloc(1, sizeof(*session));
     if (!session) {
         return NULL;
@@ -326,6 +338,7 @@ rtc_session_t *rtc_session_create(
     session->id = ++context->last_session_id;
     session->ice_fd = -1;
     session->check_timer_fd = -1;
+    session->listen_fd = -1;
     session->gather_fd = -1;
     session->config = *config;
     session->callbacks = *callbacks;
@@ -507,9 +520,23 @@ int rtc_session_set_remote_description(
     RTC_SESSION_LOG(session, RTC_LOG_DEBUG, "sdp", "远端 %s 已解析 media=%zu",
                     type == RTC_SDP_OFFER ? "Offer" : "Answer", remote.media_count);
     if (session->state == RTC_SESSION_CLOSED) return RTC_ESTATE;
+    int client = 0;
+    if (session->config.security_mode == RTC_SECURITY_DTLS_SRTP) {
+        if ((type == RTC_SDP_ANSWER) != (session->config.role == RTC_ROLE_OFFERER) ||
+            !remote.dtls.has_pin || !remote.dtls.setup ||
+            (type == RTC_SDP_ANSWER && remote.dtls.setup == RTC_SETUP_ACTPASS)) return RTC_ESECURITY;
+        for (size_t i = 0; i < remote.media_count; ++i)
+            if (!remote.media[i].rejected && !remote.media[i].secure) return RTC_ESECURITY;
+        client = remote.dtls.setup != RTC_SETUP_ACTIVE;
+        /* 已经绑定的传输不可静默改换身份。新一代协商须先重启 ICE。 */
+        if (session->dtls && (memcmp(session->remote_fingerprint, remote.dtls.pin, 32) ||
+                              client != session->dtls_client)) return RTC_ESECURITY;
+    }
+    if (session->remote_sdp && !strcmp(session->remote_sdp, sdp)) return RTC_OK;
     char *copy = strdup(sdp);
     if (!copy) return RTC_ENOMEM;
     if (session->remote_sdp && memcmp(&session->remote_ice, &remote.ice, sizeof(remote.ice))) {
+        rtc_dtls_close(session);
         rtc_ice_cancel_check(session);
         session->nominated_peer.sin_family = 0;
         session->check_succeeded = 0;
@@ -518,9 +545,11 @@ int rtc_session_set_remote_description(
     free(session->remote_sdp);
     session->remote_sdp = copy;
     session->remote_ice = remote.ice;
-    size_t index = 0;
-    for (rtc_track_t *track = session->tracks; track; track = track->next, ++index)
-        track->ready = rtc_sdp_allows_send(track, &remote, index);
+    session->dtls_client = client;
+    memcpy(session->remote_fingerprint, remote.dtls.pin, 32);
+    rtc_sdp_apply_tracks(session, &remote);
+    if (session->dtls && (session->state == RTC_SESSION_CONNECTED || session->state == RTC_SESSION_DTLS))
+        return RTC_OK;
     if (type == RTC_SDP_OFFER) {
         rtc_session_transition(session, RTC_SESSION_WAITING_REMOTE_DESCRIPTION, "已设置远端 Offer");
     } else {
@@ -545,9 +574,7 @@ int rtc_session_create_answer(rtc_session_t *session)
     result = rtc_ice_prepare(session);
     if (result == RTC_OK) result = rtc_ice_gather_host_candidates(session);
     if (result != RTC_OK) return result;
-    size_t index = 0;
-    for (rtc_track_t *track = session->tracks; track; track = track->next, ++index)
-        track->ready = rtc_sdp_allows_send(track, &remote, index);
+    rtc_sdp_apply_tracks(session, &remote);
     result = rtc_sdp_build_answer(session, &remote, &sdp);
     if (result != RTC_OK) {
         return result;
@@ -593,7 +620,15 @@ int rtc_session_restart_ice(rtc_session_t *session)
 {
     int result;
     if (!session) return RTC_EINVAL;
+    if (session->state == RTC_SESSION_CLOSED) return RTC_ESTATE;
     rtc_ice_cleanup(session);
+    /* 新代次必须重新交换本地描述和远端凭证，旧候选不能提前触发握手。 */
+    free(session->local_sdp);
+    free(session->remote_sdp);
+    session->local_sdp = session->remote_sdp = NULL;
+    memset(&session->remote_ice, 0, sizeof(session->remote_ice));
+    memset(session->remote_fingerprint, 0, sizeof(session->remote_fingerprint));
+    session->stats.dtls_connected_ms = 0;
     result = rtc_ice_prepare(session);
     if (result != RTC_OK) return result;
     result = rtc_ice_gather_host_candidates(session);

@@ -72,7 +72,7 @@ static void on_state(rtc_session_t *session, rtc_session_state_t state, void *us
     ((struct peer *)user)->state = state;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     rtc_context_t *context = rtc_context_create(NULL);
     struct peer caller = {0}, callee = {0};
@@ -82,6 +82,9 @@ int main(void)
         .media_type = RTC_MEDIA_VIDEO, .codec = RTC_CODEC_H264, .clock_rate = 90000}};
     rtc_session_config_t config = {.role = RTC_ROLE_OFFERER, .security_mode = RTC_SECURITY_PLAINTEXT,
         .ice_timeout_ms = 1200, .trickle_ice = 1, .rtcp_mux = 1, .bundle = 1};
+    if (argc >= 2)
+        config.direct_tcp = !strcmp(argv[1], "active") ? RTC_ICE_TCP_ACTIVE : RTC_ICE_TCP_PASSIVE;
+    if (argc == 3 && !strcmp(argv[2], "dtls")) config.security_mode = RTC_SECURITY_DTLS_SRTP;
     struct log_capture all = {.limit = RTC_LOG_DEBUG}, warnings = {.limit = RTC_LOG_WARN};
     rtc_source_t *source;
     rtc_track_t *track;
@@ -93,6 +96,8 @@ int main(void)
     CHECK(rtc_session_create_offer(a) == RTC_OK && caller.sdp);
 
     config.role = RTC_ROLE_ANSWERER;
+    if (argc >= 2)
+        config.direct_tcp = config.direct_tcp == RTC_ICE_TCP_ACTIVE ? RTC_ICE_TCP_PASSIVE : RTC_ICE_TCP_ACTIVE;
     callbacks.user_data = &callee;
     rtc_session_t *b = rtc_session_create(context, &config, &callbacks);
     CHECK(b && rtc_session_add_source(b, source, &track) == RTC_OK);
@@ -100,14 +105,36 @@ int main(void)
     CHECK(rtc_session_add_remote_candidate(b, "v0", 0, caller.candidate) == RTC_OK);
     CHECK(rtc_session_set_remote_description(b, RTC_SDP_OFFER, caller.sdp) == RTC_OK);
     CHECK(rtc_session_create_answer(b) == RTC_OK && callee.sdp);
+    if (config.security_mode == RTC_SECURITY_DTLS_SRTP) {
+        char *bad = strdup(callee.sdp);
+        CHECK(bad);
+        char *pin = strstr(bad, "a=fingerprint:sha-256 ");
+        CHECK(pin);
+        pin[0] = 'x';
+        CHECK(rtc_session_set_remote_description(a, RTC_SDP_ANSWER, bad) == RTC_ESECURITY);
+        free(bad);
+    }
     CHECK(rtc_session_set_remote_description(a, RTC_SDP_ANSWER, callee.sdp) == RTC_OK);
     CHECK(rtc_session_add_remote_candidate(a, "v0", 0, callee.candidate) == RTC_OK);
-    for (int i = 0; i < 30; ++i) {
+    for (int i = 0; i < 100; ++i) {
         if (caller.state == RTC_SESSION_CONNECTED && callee.state == RTC_SESSION_CONNECTED) break;
         CHECK(rtc_context_run_once(context, 50) >= 0);
     }
     CHECK(caller.state == RTC_SESSION_CONNECTED && callee.state == RTC_SESSION_CONNECTED);
+    CHECK(rtc_session_set_remote_description(a, RTC_SDP_ANSWER, callee.sdp) == RTC_OK);
+    CHECK(caller.state == RTC_SESSION_CONNECTED);
     CHECK(all.connected == 2 && all.debug > 0 && all.multiple_sessions);
+
+    if (argc >= 2) {
+        rtc_session_destroy(b);
+        for (int i = 0; i < 20 && caller.state != RTC_SESSION_FAILED; ++i)
+            CHECK(rtc_context_run_once(context, 50) >= 0);
+        CHECK(caller.state == RTC_SESSION_FAILED);
+        rtc_context_destroy(context);
+        free(caller.sdp);
+        free(callee.sdp);
+        return 0;
+    }
 
     /* 替换日志接收器，用一个只接收、从不应答的本地端口验证退避和超时。 */
     unsigned previous = all.count;

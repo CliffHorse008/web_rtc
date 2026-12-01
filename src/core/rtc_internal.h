@@ -29,9 +29,10 @@ struct rtc_track {
     rtc_source_t *source;
     char *id;
     char *mid;
-    int ready;
+    int ready, notify_ready, receive_rtp, receive_pli;
     rtc_rtp_packetizer_config_t rtp;
     uint32_t timestamp_offset;
+    uint64_t srtp_index;
     struct rtc_track *next;
 };
 
@@ -43,11 +44,18 @@ struct rtc_session {
     struct rtc_track *tracks;
     uint32_t next_track_index;
     rtc_session_stats_t stats;
+    struct rtc_dtls *dtls;
+    int dtls_client;
+    uint8_t remote_fingerprint[32];
     char *local_sdp;
     char *remote_sdp;
     uint32_t ice_generation;
     uint64_t id;
     int ice_fd;
+    struct rtc_tcp *direct_tcp;
+    int listen_fd;
+    struct sockaddr_in tcp_peer;    /* TCP 传输连接对端，active 源端口由内核分配。 */
+    struct sockaddr_in tcp_expected; /* 信令公布的候选。 */
     int check_timer_fd;
     struct rtc_turn *turn;
     int relay_check;          /* 当前被检查或已提名的本地路径。 */
@@ -81,6 +89,7 @@ struct rtc_session {
 struct rtc_context {
     int epoll_fd;
     int wake_fd;
+    struct rtc_identity *identity;
     rtc_context_config_t config;
     uint64_t last_session_id;
     rtc_log_level_t log_level;
@@ -98,8 +107,9 @@ struct rtc_context {
     struct rtc_session *sessions;
 };
 
-/* 低两位区分 UDP、连通性检查和地址收集，标签 0 留给 Context。 */
-enum { RTC_EVENT_UDP, RTC_EVENT_TIMER, RTC_EVENT_GATHER, RTC_EVENT_TURN, RTC_EVENT_BITS = 2 };
+/* 低三位区分会话 socket 和各类定时器，标签 0 留给 Context。 */
+enum { RTC_EVENT_UDP, RTC_EVENT_TIMER, RTC_EVENT_GATHER, RTC_EVENT_TURN, RTC_EVENT_TURN_TCP, RTC_EVENT_ICE_TCP,
+       RTC_EVENT_ACCEPT, RTC_EVENT_DTLS, RTC_EVENT_BITS = 3 };
 static inline uint64_t rtc_event_tag(uint64_t id, unsigned kind)
 {
     return (id << RTC_EVENT_BITS) | kind;

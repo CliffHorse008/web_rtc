@@ -1,5 +1,6 @@
 #include "ice/rtc_ice.h"
 #include "turn/rtc_turn.h"
+#include "security/rtc_dtls.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -28,10 +29,13 @@ static int send_request(rtc_session_t *session)
     uint64_t now = rtc_now_ms();
     if (now >= session->check_deadline_ms) return RTC_ETIMEOUT;
     uint64_t delay = INITIAL_RTO_MS << (session->check_attempts < 3 ? session->check_attempts : 3);
-    if (delay > session->check_deadline_ms - now) delay = session->check_deadline_ms - now;
+    if (session->config.direct_tcp || delay > session->check_deadline_ms - now) delay = session->check_deadline_ms - now;
     timer.it_value.tv_sec = delay / 1000;
     timer.it_value.tv_nsec = (delay % 1000) * 1000000;
 
+    /* passive 候选在 accept 之前只等待截止时间。TCP 连接自己负责重传。 */
+    if (session->config.direct_tcp && !session->direct_tcp)
+        return timerfd_settime(session->check_timer_fd, 0, &timer, NULL) ? RTC_EIO : RTC_OK;
     if (rtc_stun_build_check(session->last_stun_transaction, session->remote_ice.ufrag,
                              session->ice_ufrag, session->remote_ice.password, session->ice_tie_breaker,
                              session->config.role == RTC_ROLE_OFFERER, session->nominating,
@@ -69,6 +73,7 @@ int rtc_ice_start_check(rtc_session_t *session, const struct sockaddr_in *peer)
         close(fd);
         return RTC_EIO;
     }
+    rtc_dtls_close(session);
     rtc_ice_cancel_check(session);
     session->relay_check = 0;
     session->need_relay = 0;
@@ -147,17 +152,32 @@ static void selected(rtc_session_t *session)
     session->has_remote_candidate = 1;
     session->nominated_peer.sin_family = 0;
     session->stats.ice_connected_ms = rtc_now_ms();
-    RTC_SESSION_LOG(session, RTC_LOG_INFO, "ice", "候选对已通过认证和提名 local=%s", session->relay_check ? "relay" : "udp");
-    if (session->config.security_mode == RTC_SECURITY_PLAINTEXT) {
-        for (rtc_track_t *track = session->tracks; track; track = track->next) {
-            if (!track->ready) continue;
-            if (session->callbacks.on_track_state_changed) {
-                session->callbacks.on_track_state_changed(
-                    track, 1, session->callbacks.user_data);
-            }
+    RTC_SESSION_LOG(session, RTC_LOG_INFO, "ice", "候选对已通过认证和提名 local=%s", session->relay_check ? "relay" : session->config.direct_tcp ? "tcp" : "udp");
+    if (session->config.security_mode == RTC_SECURITY_DTLS_SRTP) rtc_dtls_start(session);
+    else if (session->config.security_mode == RTC_SECURITY_PLAINTEXT) rtc_ice_media_ready(session);
+}
+
+void rtc_ice_media_ready(rtc_session_t *session)
+{
+    if (session->callbacks.on_track_state_changed) {
+        rtc_context_t *ctx = session->context;
+        uint64_t id = session->id;
+        rtc_session_state_t initial = session->state;
+        for (rtc_track_t *track = session->tracks; track; track = track->next)
+            track->notify_ready = track->ready;
+        /* 回调可以移除任意轨道或挂断。按会话编号重新查找，避免沿用失效指针。 */
+        for (;;) {
+            rtc_track_t *track = session->tracks;
+            while (track && !track->notify_ready) track = track->next;
+            if (!track) break;
+            track->notify_ready = 0;
+            session->callbacks.on_track_state_changed(track, 1, session->callbacks.user_data);
+            session = ctx->sessions;
+            while (session && session->id != id) session = session->next;
+            if (!session || session->state != initial) return;
         }
-        rtc_session_transition(session, RTC_SESSION_CONNECTED, "候选对提名成功");
     }
+    rtc_session_transition(session, RTC_SESSION_CONNECTED, "媒体传输已就绪");
 }
 
 void rtc_ice_on_nomination(rtc_session_t *session, const struct sockaddr_in *peer)

@@ -36,7 +36,8 @@ typedef enum {
     RTC_ROLE_ANSWERER = 1
 } rtc_role_t;
 
-/* 媒体安全模式。明文和预置密钥仅用于自研对端或内部联调。 */
+/* 明文用于内部联调。标准拉流使用 DTLS-SRTP，通过宿主可信信令校验 SHA-256
+ * 指纹，握手成功后才发送加密 RTP。预置密钥模式为预留接口。 */
 typedef enum {
     RTC_SECURITY_PLAINTEXT = 0,
     RTC_SECURITY_PRESHARED_SRTP = 1,
@@ -80,15 +81,22 @@ typedef enum {
 
 typedef enum {
     RTC_ICE_TRANSPORT_UDP = 0,
-    RTC_ICE_TRANSPORT_TCP = 1,
+    RTC_ICE_TRANSPORT_TCP = 1, /* 设备至 TURN 服务的控制报文和媒体均走 TCP。 */
     RTC_ICE_TRANSPORT_TLS = 2
 } rtc_ice_transport_t;
 
-/* 候选路径策略。ALL 先尝试 Host，失败后自动申请 TURN/UDP。 */
+/* 候选路径策略。默认直连路径优先，配置中继后可回退至 TURN。 */
 typedef enum {
     RTC_ICE_POLICY_ALL = 0,
     RTC_ICE_POLICY_RELAY = 1
 } rtc_ice_policy_t;
+
+/* 直连媒体的 ICE-TCP 角色与 SDP Offer/Answer 角色独立。两端分别使用 active 和 passive。 */
+typedef enum {
+    RTC_ICE_TCP_DISABLED = 0, /* 默认使用 UDP 候选，可按服务器配置走 TURN/TCP。 */
+    RTC_ICE_TCP_ACTIVE,       /* 主动连接对端公布的 passive TCP 端口。 */
+    RTC_ICE_TCP_PASSIVE       /* 监听本地 TCP 端口，接受对端 active 连接。 */
+} rtc_ice_tcp_mode_t;
 
 typedef enum {
     RTC_SRTP_AES128_CM_SHA1_80 = 0,
@@ -102,7 +110,7 @@ typedef enum {
     RTC_FRAME_DISCONTINUITY = 1u << 2
 } rtc_frame_flags_t;
 
-/* STUN/TURN 服务地址。host 字符串由调用方持有，配置调用返回后库会复制。 */
+/* STUN/TURN 服务地址。host 可填 IPv4 地址或具有 IPv4 记录的域名，配置时复制。 */
 typedef struct {
     rtc_ice_server_type_t type;
     rtc_ice_transport_t transport;
@@ -164,7 +172,8 @@ typedef struct {
     int bundle;
     rtc_ice_policy_t ice_policy; /* RELAY 仅使用设备主动申请到的 TURN relay。 */
     uint32_t ice_timeout_ms; /* STUN 地址收集与对端检查各自的超时，0 表示 5000 ms。 */
-    uint32_t dtls_timeout_ms;
+    uint32_t dtls_timeout_ms; /* ICE 提名后的 DTLS 握手总时限，0 表示 10000 ms。 */
+    rtc_ice_tcp_mode_t direct_tcp; /* 直连 TCP 专用模式，配合 RTC_ICE_POLICY_ALL。 */
 } rtc_session_config_t;
 
 typedef struct {
@@ -190,13 +199,20 @@ typedef struct {
     /* Track 已经可以发送或暂时不可发送。 */
     void (*on_track_state_changed)(
         rtc_track_t *track, int ready, void *user_data);
-    /* 对端发送 PLI 或首帧需要关键帧时触发。 */
+    /* 对端为已协商的视频轨发送 PLI，或宿主显式请求关键帧时触发。 */
     void (*on_need_keyframe)(rtc_track_t *track, void *user_data);
     /* 发生不可恢复错误。message 仅在回调期间有效。 */
     void (*on_error)(
         rtc_session_t *session, int error_code,
         const char *message, void *user_data);
     void *user_data;
+    /* 注册后为所选音视频格式协商接收能力。逐包上报完整明文 RTP（含包头、
+     * 扩展和填充），ssrc 区分远端流。data 仅在回调期间有效，异步使用请复制。 */
+    void (*on_rtp_packet)(rtc_session_t *session, rtc_media_type_t media, rtc_codec_t codec,
+                          uint32_t ssrc, const uint8_t *data, size_t size, void *user_data);
+    /* 已通过传输校验的完整 RTCP 数据报，可包含多个子包。上层可读取 RR、NACK 等。
+     * data 仅在回调期间有效。PLI 另通过 on_need_keyframe 通知对应视频轨。 */
+    void (*on_rtcp_packet)(rtc_session_t *session, const uint8_t *data, size_t size, void *user_data);
 } rtc_callbacks_t;
 
 /* 会话统计。字符串字段由库填充，调用方无需释放。 */
@@ -205,7 +221,7 @@ typedef struct {
     uint64_t local_description_ms;
     uint64_t first_candidate_ms;
     uint64_t ice_connected_ms;
-    uint64_t dtls_connected_ms;
+    uint64_t dtls_connected_ms; /* 指纹校验并启用 SRTP 的单调毫秒时间。 */
     uint64_t first_rtp_ms;
     uint64_t bytes_sent;
     uint64_t packets_sent;
@@ -276,7 +292,8 @@ int rtc_context_get_epoll_fd(rtc_context_t *context);
 
 /* 配置服务器并复制 host，传入 NULL 和数量 0 可清空。配置时同步解析
  * STUN/UDP 的 IPv4 地址（端口 0 取 3478），解析失败写日志并跳过。
- * TURN/UDP 在会话创建时按 priority 选择，并通过 credential_cb 获取长期凭证。
+ * TURN 支持 UDP 和 TCP，优先选择 priority 较大的服务。开始收集时通过
+ * credential_cb 获取凭证。TURN/TCP 向对端公告 UDP relay 候选。
  * 新配置在下次启动候选收集时生效，进行中的探测使用原地址。 */
 int rtc_context_set_ice_servers(
     rtc_context_t *context,
@@ -294,7 +311,8 @@ int rtc_source_unregister(rtc_source_t *source);
 int rtc_source_get_info(rtc_source_t *source, rtc_source_info_t *info);
 
 /* 在 Context 驱动线程同步投递一个编码帧，timestamp_rate 必须大于零。
- * 返回后可复用 data。暂无可发送轨道时返回 RTC_EAGAIN。多会话中某一路失败时，
+ * 返回后可复用 data。暂无可发送轨道或 TCP 发送队列已满时返回 RTC_EAGAIN。
+ * TCP 队列以 RTP 包为单位，帧的部分分片可能已经投递。多会话中某一路失败时，
  * 其余会话可能已收到该帧，宿主应继续投递下一帧。 */
 int rtc_source_push_frame(
     rtc_source_t *source, const rtc_encoded_frame_t *frame);
@@ -321,7 +339,8 @@ int rtc_session_create_offer(rtc_session_t *session);
 int rtc_session_set_remote_description(
     rtc_session_t *session, rtc_sdp_type_t type, const char *sdp);
 int rtc_session_create_answer(rtc_session_t *session);
-/* 传入远端 IPv4 UDP 候选。SDP 未就绪时暂存最近一路候选，
+/* 传入远端 IPv4 候选。直连 TCP 模式要求 TCP 候选携带互补的 tcptype，
+ * 其他模式接收 UDP 候选。SDP 未就绪时暂存最近一路候选，
  * 双方描述就绪后异步执行认证检查，结果通过状态回调通知。 */
 int rtc_session_add_remote_candidate(
     rtc_session_t *session, const char *mid, int mline_index,
@@ -329,7 +348,7 @@ int rtc_session_add_remote_candidate(
 int rtc_session_end_remote_candidates(rtc_session_t *session);
 int rtc_session_restart_ice(rtc_session_t *session);
 
-/* 为自研对端注入预共享 SRTP 密钥。标准 WebRTC 应使用 RTC_SECURITY_DTLS_SRTP。 */
+/* 预留的自研对端密钥注入接口，当前返回 RTC_EUNSUPPORTED。 */
 int rtc_session_set_srtp_key(
     rtc_session_t *session, rtc_srtp_profile_t profile,
     const uint8_t *master_key, size_t master_key_size,

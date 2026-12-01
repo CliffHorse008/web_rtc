@@ -10,7 +10,7 @@ TEST_USER=${COTURN_USER:-rtc-test}
 PASSWORD=${COTURN_PASSWORD:-rtc-test-password}
 mkdir -p "$ROOT/run" "$ROOT/log"
 LD_LIBRARY_PATH="$ROOT/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  exec "$ROOT/usr/bin/turnserver" -n --relay-threads=1 --no-tcp \
+  exec "$ROOT/usr/bin/turnserver" -n --relay-threads=1 \
   --no-cli --no-tls --no-dtls --allow-loopback-peers --cli-password=rtc-cli-test \
   --listening-ip=127.0.0.1 --relay-ip=127.0.0.1 \
   --listening-port="$PORT" --min-port=49160 --max-port=49200 \

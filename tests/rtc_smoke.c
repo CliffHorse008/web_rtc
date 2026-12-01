@@ -41,6 +41,11 @@ int main(void)
     session_config.bundle = 1;
     callbacks.on_local_description = on_description;
     session = rtc_session_create(context, &session_config, &callbacks);
+#ifndef RTC_ENABLE_DTLS
+    if (session) return 3;
+    session_config.security_mode = RTC_SECURITY_PLAINTEXT;
+    session = rtc_session_create(context, &session_config, &callbacks);
+#endif
     if (!session) return 3;
     if (rtc_session_add_source(session, source, &track) != RTC_OK) return 4;
     if (rtc_session_create_offer(session) != RTC_OK) return 5;
