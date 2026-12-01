@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* 头文件对应的库版本，格式为主版本.次版本.修订版本。 */
-#define RTC_VERSION "0.1.0"
+#define RTC_VERSION "1.0.0"
 
 #ifdef __cplusplus
 extern "C" {
