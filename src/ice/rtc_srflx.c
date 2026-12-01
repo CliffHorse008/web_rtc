@@ -46,7 +46,10 @@ int rtc_stun_resolve_servers(rtc_context_t *context, const rtc_ice_server_t *ser
             size_t j = 0;
             while (j < n && !same_address(&endpoints[j], &addr)) ++j;
             if (j < n) continue;
-            struct sockaddr_in *more = reallocarray(endpoints, n + 1, sizeof(*more));
+            struct sockaddr_in *more = NULL;
+            /* 扩容前检查元素数，避免加法或字节数乘法溢出。 */
+            if (n < SIZE_MAX / sizeof(*endpoints))
+                more = realloc(endpoints, (n + 1) * sizeof(*endpoints));
             if (!more) {
                 freeaddrinfo(addresses);
                 free(endpoints);
