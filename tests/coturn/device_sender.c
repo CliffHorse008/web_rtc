@@ -1,0 +1,130 @@
+/* 仅用公共 API 驱动发送端。标准输入输出作为测试信令，日志写到 stderr。 */
+#define _POSIX_C_SOURCE 200809L
+#include "rtc/rtc.h"
+#include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void description(rtc_session_t *s, rtc_sdp_type_t type, const char *sdp, void *user)
+{
+    (void)s; (void)type; (void)user;
+    fputs(sdp, stdout);
+    puts("END");
+    fflush(stdout);
+}
+
+struct signal_state {
+    rtc_session_state_t current;
+    int mapped;
+};
+
+static void candidate(rtc_session_t *s, const char *mid, int index, const char *value, void *user)
+{
+    (void)s; (void)mid; (void)index;
+    if (!strstr(value, " typ srflx ") && !strstr(value, " typ relay ")) return;
+    puts(value);
+    fflush(stdout);
+    ((struct signal_state *)user)->mapped = 1;
+}
+
+static void state(rtc_session_t *s, rtc_session_state_t next, void *user)
+{
+    (void)s;
+    ((struct signal_state *)user)->current = next;
+}
+
+static int credential(const char *host, uint16_t port, char *user, size_t user_size,
+                      char *password, size_t capacity, uint64_t *expiry, void *data)
+{
+    (void)host; (void)port; (void)data;
+    const char *secret = getenv("COTURN_PASSWORD");
+    if (!secret || user_size < sizeof("rtc-test") || strlen(secret) >= capacity) return -1;
+    strcpy(user, "rtc-test");
+    strcpy(password, secret);
+    *expiry = 0;
+    return 0;
+}
+
+static void diagnostic(const rtc_log_record_t *log, void *user)
+{
+    (void)user;
+    if (!strcmp(log->module, "turn") || log->level <= RTC_LOG_WARN)
+        fprintf(stderr, "device %s: %s\n", log->module, log->message);
+}
+
+static uint64_t now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int stream(rtc_context_t *ctx, const uint8_t *au, size_t length, const char *host, int relay)
+{
+    struct signal_state signals = {.current = RTC_SESSION_NEW};
+    rtc_callbacks_t cb = {.on_local_description = description, .on_state_changed = state,
+                          .on_local_candidate = candidate, .user_data = &signals};
+    rtc_session_config_t cfg = {.role = RTC_ROLE_OFFERER, .security_mode = RTC_SECURITY_PLAINTEXT,
+                                .bundle = 1, .rtcp_mux = 1, .trickle_ice = 1,
+                                .ice_policy = relay ? RTC_ICE_POLICY_RELAY : RTC_ICE_POLICY_ALL};
+    rtc_source_config_t camera = {.source_id = "camera", .format = {.codec = RTC_CODEC_H264,
+        .media_type = RTC_MEDIA_VIDEO, .clock_rate = 90000, .payload_type = 96, .fmtp = "packetization-mode=1"}};
+    rtc_source_t *source;
+    rtc_track_t *track;
+    if (host) {
+        rtc_ice_server_t server = {.type = relay ? RTC_ICE_SERVER_TURN : RTC_ICE_SERVER_STUN, .host = host};
+        if (rtc_context_set_ice_servers(ctx, &server, 1, relay ? credential : NULL, NULL)) return 1;
+    }
+    rtc_session_t *s = rtc_session_create(ctx, &cfg, &cb);
+    if (!s || rtc_source_register(ctx, &camera, &source) || rtc_session_add_source(s, source, &track) ||
+        rtc_session_create_offer(s)) return 1;
+    /* NAT 用例通过测试信令只交付映射候选，外层用例限制总等待时间。 */
+    while (host && !signals.mapped)
+        if (rtc_context_run_once(ctx, -1) < 0) return 1;
+
+    char answer[4096] = "", line[1024];
+    while (fgets(line, sizeof(line), stdin) && strcmp(line, "END\n")) {
+        if (strlen(answer) + strlen(line) >= sizeof(answer)) return 1;
+        strcat(answer, line);
+    }
+    if (!fgets(line, sizeof(line), stdin) || rtc_session_set_remote_description(s, RTC_SDP_ANSWER, answer) ||
+        rtc_session_add_remote_candidate(s, "v0", 0, line)) return 1;
+    while (signals.current != RTC_SESSION_CONNECTED && signals.current != RTC_SESSION_FAILED)
+        if (rtc_context_run_once(ctx, 500) < 0) return 1;
+    rtc_encoded_frame_t frame = {.data = au, .size = length, .timestamp_rate = 90000,
+                                 .flags = RTC_FRAME_KEY};
+    if (rtc_source_push_frame(source, &frame)) return 1;
+    if (relay) {
+        /* coturn 将租约限制为四秒。首包后继续驱动事件循环，跨过原始租约再发一帧。 */
+        uint64_t end = now_ms() + 5100;
+        while (now_ms() < end)
+            if (rtc_context_run_once(ctx, 100) < 0) return 1;
+        frame.timestamp += 90000;
+        if (rtc_source_push_frame(source, &frame)) return 1;
+        if (!fgets(line, sizeof(line), stdin) || strcmp(line, "CLOSE\n")) return 1;
+    }
+    rtc_session_stats_t stats;
+    if (rtc_session_get_stats(s, &stats) || stats.packets_sent < 2) return 1;
+    fprintf(stderr, "device: packets=%llu first_rtp_ms_since_create=%llu\n",
+            (unsigned long long)stats.packets_sent,
+            (unsigned long long)(stats.first_rtp_ms - stats.session_create_ms));
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2 || argc > 4) return 1;
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) return 1;
+    uint8_t au[65536];
+    size_t length = fread(au, 1, sizeof(au), f);
+    fclose(f);
+    if (!length || length == sizeof(au)) return 1;
+    rtc_context_t *ctx = rtc_context_create(NULL);
+    if (!ctx) return 1;
+    rtc_context_set_log_callback(ctx, RTC_LOG_DEBUG, diagnostic, NULL);
+    int result = stream(ctx, au, length, argc >= 3 ? argv[2] : NULL, argc == 4 && !strcmp(argv[3], "turn"));
+    rtc_context_destroy(ctx);
+    return result;
+}
