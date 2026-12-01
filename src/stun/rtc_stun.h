@@ -26,7 +26,9 @@ typedef enum {
 typedef struct {
     uint8_t transaction_id[RTC_STUN_TRANSACTION_ID_SIZE];
     uint16_t role_attribute;
+    uint64_t tie_breaker;
     int has_priority;
+    uint32_t priority;
     int nominated;
     const uint8_t *username; /* 借用原始数据报，按 username_length 读取。 */
     size_t username_length;
@@ -75,5 +77,10 @@ int rtc_stun_build_check(const uint8_t transaction[12], const char *destination,
                          const char *source, const char *password, uint64_t tie_breaker,
                          int controlling, int nominate, uint8_t *packet, size_t capacity,
                          size_t *length);
+int rtc_stun_build_consent(const uint8_t transaction[12], const char *destination,
+                           const char *source, const char *password,
+                           uint8_t *packet, size_t capacity, size_t *length);
+int rtc_stun_build_role_conflict(const rtc_stun_message_t *request, const char *password,
+                                 uint8_t *packet, size_t capacity, size_t *length);
 
 #endif

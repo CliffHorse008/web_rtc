@@ -309,8 +309,7 @@ void rtc_turn_receive(rtc_session_t *s, uint8_t *packet, size_t length)
                     method, res.lifetime, t->channel);
     if (schedule(s)) { failed(s, "TURN 租约调度失败"); return; }
     if (candidate[0] && s->callbacks.on_local_candidate) {
-        s->callbacks.on_local_candidate(s, s->tracks ? s->tracks->mid : "0", 0, candidate,
-                                        s->callbacks.user_data);
+        rtc_ice_emit_candidate(s, candidate);
         return;
     }
     if (method == TURN_CHANNEL_BIND && s->need_relay && s->check_timer_fd >= 0 &&

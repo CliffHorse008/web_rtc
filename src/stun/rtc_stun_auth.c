@@ -85,10 +85,8 @@ int rtc_stun_verify(uint8_t *packet, const rtc_stun_message_t *msg, const char *
     return rtc_stun_verify_key(packet, msg, (const uint8_t *)password, strlen(password));
 }
 
-int rtc_stun_build_check(const uint8_t transaction[12], const char *destination,
-                         const char *source, const char *password, uint64_t tie_breaker,
-                         int controlling, int nominate, uint8_t *packet, size_t capacity,
-                         size_t *length)
+static int build_request(const uint8_t transaction[12], const char *destination,
+                         const char *source, uint8_t *packet, size_t capacity, size_t *length)
 {
     size_t name_length = strlen(destination) + 1 + strlen(source);
     size_t padded = (name_length + 3) & ~(size_t)3;
@@ -101,7 +99,38 @@ int rtc_stun_build_check(const uint8_t transaction[12], const char *destination,
     memcpy(packet + pos + 4, destination, strlen(destination));
     packet[pos + 4 + strlen(destination)] = ':';
     memcpy(packet + pos + 5 + strlen(destination), source, strlen(source));
-    pos += 4 + padded;
+    *length = pos + 4 + padded;
+    return 0;
+}
+
+int rtc_stun_build_consent(const uint8_t transaction[12], const char *destination,
+                           const char *source, const char *password,
+                           uint8_t *packet, size_t capacity, size_t *length)
+{
+    if (build_request(transaction, destination, source, packet, capacity, length)) return -1;
+    return rtc_stun_sign(packet, capacity, length, password);
+}
+
+int rtc_stun_build_role_conflict(const rtc_stun_message_t *request, const char *password,
+                                 uint8_t *packet, size_t capacity, size_t *length)
+{
+    if (capacity < 60 || rtc_stun_build_binding_request(request->transaction_id, packet, capacity, length))
+        return -1;
+    put16(packet, RTC_STUN_BINDING_ERROR_RESPONSE);
+    put16(packet + 20, 0x0009);
+    put16(packet + 22, 4);
+    put32(packet + 24, 4u * 256 + 87);
+    *length = 28;
+    return rtc_stun_sign(packet, capacity, length, password);
+}
+
+int rtc_stun_build_check(const uint8_t transaction[12], const char *destination,
+                         const char *source, const char *password, uint64_t tie_breaker,
+                         int controlling, int nominate, uint8_t *packet, size_t capacity,
+                         size_t *length)
+{
+    if (build_request(transaction, destination, source, packet, capacity, length)) return -1;
+    size_t pos = *length;
     put16(packet + pos, RTC_STUN_PRIORITY);
     put16(packet + pos + 2, 4);
     put32(packet + pos + 4, 0x6effffff); /* peer-reflexive 优先级，组件 1。 */

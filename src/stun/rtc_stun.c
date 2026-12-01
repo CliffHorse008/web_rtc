@@ -145,6 +145,7 @@ int rtc_stun_parse_message(
         case RTC_STUN_PRIORITY:
             if (message->has_priority || attribute_length != 4) return -1;
             message->has_priority = 1;
+            message->priority = read_u32(buffer + offset + 4);
             break;
         case RTC_STUN_USE_CANDIDATE:
             if (message->nominated || attribute_length) return -1;
@@ -154,6 +155,8 @@ int rtc_stun_parse_message(
         case RTC_STUN_CONTROLLED:
             if (message->role_attribute || attribute_length != 8) return -1;
             message->role_attribute = attribute_type;
+            message->tie_breaker = ((uint64_t)read_u32(buffer + offset + 4) << 32) |
+                                    read_u32(buffer + offset + 8);
             break;
         case RTC_STUN_INTEGRITY:
             if (attribute_length != 20) return -1;

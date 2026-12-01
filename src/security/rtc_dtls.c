@@ -1,6 +1,6 @@
 #include "security/rtc_dtls.h"
 #include "security/rtc_identity.h"
-#include "security/rtc_srtp.h"
+#include "security/rtc_media_keys.h"
 #include "ice/rtc_ice.h"
 
 #include <errno.h>
@@ -17,8 +17,6 @@
 struct rtc_dtls {
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config config;
-    struct rtc_srtp_keys tx;
-    struct rtc_srtp_rx rtcp_rx, rtp_rx;
     uint8_t material[60];
     int exported;
     int timer, ready;
@@ -68,9 +66,7 @@ void rtc_dtls_close(rtc_session_t *s)
     struct rtc_dtls *d = s->dtls;
     if (!d) return;
     if (d->timer >= 0) close(d->timer);
-    rtc_srtp_keys_free(&d->tx);
-    rtc_srtp_keys_free(&d->rtcp_rx.keys);
-    rtc_srtp_keys_free(&d->rtp_rx.keys);
+    rtc_media_keys_close(s);
     mbedtls_ssl_free(&d->ssl);
     mbedtls_ssl_config_free(&d->config);
     mbedtls_platform_zeroize(d, sizeof(*d));
@@ -81,7 +77,7 @@ void rtc_dtls_close(rtc_session_t *s)
 static void fail(rtc_session_t *s, const char *reason, int rc)
 {
     RTC_SESSION_LOG(s, RTC_LOG_ERROR, "dtls", "%s rc=%d", reason, rc);
-    rtc_dtls_close(s);
+    rtc_ice_cleanup(s);
     rtc_session_transition(s, RTC_SESSION_FAILED, reason);
 }
 
@@ -113,16 +109,15 @@ static int activate_keys(rtc_session_t *s)
         info.MBEDTLS_PRIVATE(mki_len)) return RTC_EUNSUPPORTED;
     if (!d->exported) return RTC_ESECURITY;
     /* RFC 5764：client_key, server_key, client_salt, server_salt。 */
-    int rc = rtc_srtp_tx_init(&d->tx, d->material + (s->dtls_client ? 0 : 16),
-                             d->material + (s->dtls_client ? 32 : 46));
-    if (!rc) rc = rtc_srtcp_rx_init(&d->rtcp_rx, d->material + (s->dtls_client ? 16 : 0),
-                                    d->material + (s->dtls_client ? 46 : 32));
-    if (!rc && s->callbacks.on_rtp_packet)
-        rc = rtc_srtp_rx_init(&d->rtp_rx, d->material + (s->dtls_client ? 16 : 0),
-                              d->material + (s->dtls_client ? 46 : 32));
+    rtc_srtp_master_t tx, rx;
+    memcpy(tx.key, d->material + (s->dtls_client ? 0 : 16), sizeof(tx.key));
+    memcpy(rx.key, d->material + (s->dtls_client ? 16 : 0), sizeof(rx.key));
+    memcpy(tx.salt, d->material + (s->dtls_client ? 32 : 46), sizeof(tx.salt));
+    memcpy(rx.salt, d->material + (s->dtls_client ? 46 : 32), sizeof(rx.salt));
+    int rc = rtc_media_keys_install(s, &tx, &rx, 0);
+    mbedtls_platform_zeroize(&tx, sizeof(tx));
+    mbedtls_platform_zeroize(&rx, sizeof(rx));
     mbedtls_platform_zeroize(d->material, sizeof(d->material));
-    for (rtc_track_t *track = s->tracks; track; track = track->next)
-        track->srtp_index = track->rtp.sequence;
     return rc;
 }
 
@@ -216,22 +211,4 @@ void rtc_dtls_receive(rtc_session_t *s, const struct sockaddr_in *peer, int rela
     d->input = NULL;
     d->input_len = 0;
     if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) fail(s, "对端关闭 DTLS", rc);
-}
-
-int rtc_dtls_protect(rtc_session_t *s, uint64_t index, uint8_t *packet, size_t len)
-{
-    if (!s->dtls || !s->dtls->ready) return RTC_ESTATE;
-    return rtc_srtp_seal(&s->dtls->tx, index, packet, len) ? RTC_ESECURITY : RTC_OK;
-}
-
-int rtc_dtls_open_rtcp(rtc_session_t *s, uint8_t *packet, size_t *len)
-{
-    if (!s->dtls || !s->dtls->ready) return RTC_ESTATE;
-    return rtc_srtcp_open(&s->dtls->rtcp_rx, packet, len) ? RTC_ESECURITY : RTC_OK;
-}
-
-int rtc_dtls_open_rtp(rtc_session_t *s, uint8_t *packet, size_t header, size_t *len)
-{
-    if (!s->dtls || !s->dtls->ready) return RTC_ESTATE;
-    return rtc_srtp_open(&s->dtls->rtp_rx, packet, header, len) ? RTC_ESECURITY : RTC_OK;
 }

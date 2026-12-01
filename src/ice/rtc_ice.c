@@ -5,6 +5,7 @@
 #include "turn/rtc_turn.h"
 #include "stun/rtc_stun.h"
 #include "security/rtc_dtls.h"
+#include "security/rtc_media_keys.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -131,6 +132,15 @@ int rtc_ice_prepare(rtc_session_t *session)
     return RTC_OK;
 }
 
+void rtc_ice_emit_candidate(rtc_session_t *session, const char *candidate)
+{
+    if (!session->stats.first_candidate_ms) session->stats.first_candidate_ms = rtc_now_ms();
+    if (session->callbacks.on_local_candidate)
+        session->callbacks.on_local_candidate(session, session->candidate_mid[0] ? session->candidate_mid :
+            (session->tracks ? session->tracks->mid : "0"), session->candidate_mline, candidate,
+            session->callbacks.user_data);
+}
+
 static int emit_candidate(rtc_session_t *session, const char *address)
 {
     int length;
@@ -146,14 +156,10 @@ static int emit_candidate(rtc_session_t *session, const char *address)
     if (length < 0 || (size_t)length >= sizeof(session->host_candidate)) {
         return RTC_EPROTO;
     }
-    if (!session->stats.first_candidate_ms) session->stats.first_candidate_ms = rtc_now_ms();
     RTC_SESSION_LOG(session, RTC_LOG_DEBUG, "ice", "收集 host 候选 address=%s port=%u",
                     address, session->ice_port);
-    if (session->callbacks.on_local_candidate) {
-        session->callbacks.on_local_candidate(
-            session, session->tracks ? session->tracks->mid : "0", 0, session->host_candidate,
-            session->callbacks.user_data);
-    }
+    if (session->config.ice_policy != RTC_ICE_POLICY_RELAY)
+        rtc_ice_emit_candidate(session, session->host_candidate);
     return RTC_OK;
 }
 
@@ -197,6 +203,28 @@ ssize_t rtc_ice_send(rtc_session_t *s, const struct sockaddr_in *peer, const uin
     return sendto(s->ice_fd, data, size, 0, (const struct sockaddr *)peer, sizeof(*peer));
 }
 
+static int queue_endpoint(rtc_session_t *session, const struct sockaddr_in *endpoint,
+                          const char *ufrag, uint32_t priority)
+{
+    if (session->pair_selected) return RTC_OK;
+    for (size_t i = 0; i < session->candidate_count; ++i) {
+        const struct rtc_ice_candidate *item = &session->candidates[i];
+        if (item->endpoint.sin_addr.s_addr == endpoint->sin_addr.s_addr &&
+            item->endpoint.sin_port == endpoint->sin_port &&
+            (!strcmp(item->ufrag, ufrag) ||
+             (!*item->ufrag && !strcmp(session->remote_ice.ufrag, ufrag)))) return RTC_OK;
+    }
+    if (session->candidate_count == RTC_MAX_REMOTE_CANDIDATES) return RTC_EBUSY;
+    struct rtc_ice_candidate *item = &session->candidates[session->candidate_count++];
+    *item = (struct rtc_ice_candidate){.endpoint = *endpoint, .priority = priority};
+    strcpy(item->ufrag, ufrag);
+    if (session->check_timer_fd >= 0 && !session->config.direct_tcp &&
+        !session->check_succeeded && session->check_deadline_ms > rtc_now_ms() + 1000 &&
+        (!*ufrag || !strcmp(session->remote_ice.ufrag, ufrag)))
+        session->check_deadline_ms = rtc_now_ms() + 1000;
+    return RTC_OK;
+}
+
 static void handle_binding(rtc_session_t *session, const struct sockaddr_in *peer, uint8_t *buffer,
                            const rtc_stun_message_t *parsed, int relay)
 {
@@ -212,10 +240,24 @@ static void handle_binding(rtc_session_t *session, const struct sockaddr_in *pee
             RTC_SESSION_LOG(session, RTC_LOG_DEBUG, "stun", "忽略未通过短期凭证校验的请求");
             return;
         }
-        int peer_controlling = session->config.role == RTC_ROLE_ANSWERER;
-        if (!parsed->has_priority ||
-            parsed->role_attribute != (peer_controlling ? RTC_STUN_CONTROLLING : RTC_STUN_CONTROLLED) ||
-            (parsed->nominated && !peer_controlling)) return;
+        int peer_controlling = parsed->role_attribute == RTC_STUN_CONTROLLING;
+        int consent = !parsed->role_attribute && !parsed->has_priority && !parsed->nominated;
+        int switched = 0;
+        if (!consent) {
+            if (!parsed->has_priority || !parsed->role_attribute || (parsed->nominated && !peer_controlling))
+                return;
+            if (peer_controlling == session->ice_controlling) {
+                if (session->pair_selected || (peer_controlling ? session->ice_tie_breaker >= parsed->tie_breaker :
+                                                                  session->ice_tie_breaker < parsed->tie_breaker)) {
+                    if (!rtc_stun_build_role_conflict(parsed, session->ice_pwd, response, sizeof(response),
+                                                       &response_length))
+                        (void)rtc_ice_send(session, peer, response, response_length, relay);
+                    return;
+                }
+                session->ice_controlling = !session->ice_controlling;
+                switched = 1;
+            }
+        }
         if (rtc_stun_build_binding_success(parsed, (const struct sockaddr *)peer,
                                            sizeof(*peer), response, sizeof(response),
                                            &response_length) == 0 &&
@@ -225,20 +267,38 @@ static void handle_binding(rtc_session_t *session, const struct sockaddr_in *pee
             } else {
                 RTC_SESSION_LOG(session, RTC_LOG_DEBUG, "stun", "已回复 Binding Request bytes=%zu",
                                 response_length);
+                /* 经认证的直连检查可发现 peer-reflexive 地址，属于当前远端代次。 */
+                if (!consent && !relay && !session->config.direct_tcp &&
+                    session->config.ice_policy == RTC_ICE_POLICY_ALL)
+                    (void)queue_endpoint(session, peer, session->remote_ice.ufrag, parsed->priority);
                 if (parsed->nominated) {
                     session->nominated_relay = relay;
                     rtc_ice_on_nomination(session, peer);
                     return;
                 }
+                if (!session->pair_selected && session->check_timer_fd < 0) {
+                    (void)rtc_ice_check_pending(session);
+                    return;
+                }
             }
         }
+        if (switched) rtc_ice_retry_role(session);
     } else if (parsed->type == RTC_STUN_BINDING_SUCCESS_RESPONSE && parsed->has_mapped_address) {
         if (rtc_stun_verify(buffer, parsed, session->remote_ice.password)) {
             RTC_SESSION_LOG(session, RTC_LOG_DEBUG, "stun", "忽略未通过完整性校验的响应");
             return;
         }
         if (relay == session->relay_check) rtc_ice_accept_response(session, peer, parsed);
-        return;
+    } else if (parsed->type == RTC_STUN_BINDING_ERROR_RESPONSE &&
+               relay == session->relay_check && rtc_ice_transaction_matches(session, peer, parsed) &&
+               !rtc_stun_verify(buffer, parsed, session->remote_ice.password)) {
+        if (session->pair_selected && parsed->error_code == 403) {
+            rtc_ice_cleanup(session);
+            rtc_session_transition(session, RTC_SESSION_FAILED, "对端终止 ICE consent");
+        } else if (!session->pair_selected && parsed->error_code == 487) {
+            session->ice_controlling = !session->ice_controlling;
+            rtc_ice_retry_role(session);
+        }
     }
 }
 
@@ -323,6 +383,7 @@ void rtc_ice_cleanup(rtc_session_t *session)
 {
     if (!session) return;
     rtc_dtls_close(session);
+    rtc_media_keys_close(session);
     rtc_ice_tcp_close(session);
     rtc_turn_close(session);
     session->relay_check = 0;
@@ -335,14 +396,17 @@ void rtc_ice_cleanup(rtc_session_t *session)
         session->ice_fd = -1;
     }
     session->nominated_peer.sin_family = 0;
-    session->pending_peer.sin_family = 0;
+    session->candidate_count = 0;
+    session->remote_candidates_ended = 0;
     session->check_succeeded = 0;
     session->stats.ice_connected_ms = 0;
+    session->stats.selected_local_candidate[0] = '\0';
+    session->stats.selected_remote_candidate[0] = '\0';
     session->ice_prepared = 0;
     session->host_candidate[0] = '\0';
 }
 
-int rtc_ice_add_remote_candidate(rtc_session_t *session, const char *candidate)
+int rtc_ice_queue_candidate(rtc_session_t *session, const char *candidate)
 {
     char foundation[64];
     char transport[16];
@@ -361,37 +425,55 @@ int rtc_ice_add_remote_candidate(rtc_session_t *session, const char *candidate)
         port == 0 || port > 65535u) {
         return RTC_EPROTO;
     }
-    if (session->config.direct_tcp) {
-        if (strcasecmp(transport, "TCP")) return RTC_EUNSUPPORTED;
-        char name[64], value[256];
-        int matched = 0, step;
-        const char *attrs = candidate + consumed;
-        while (sscanf(attrs, "%63s %255s%n", name, value, &step) == 2) {
-            if (!strcasecmp(name, "tcptype")) {
-                const char *expected = session->config.direct_tcp == RTC_ICE_TCP_ACTIVE ? "passive" : "active";
-                if (matched || strcasecmp(expected, value)) return RTC_EUNSUPPORTED;
-                matched = 1;
-            }
-            attrs += step;
+    if (strcasecmp(transport, session->config.direct_tcp ? "TCP" : "UDP")) return RTC_EUNSUPPORTED;
+    char name[64], value[257], ufrag[257] = "";
+    int matched = 0, step;
+    const char *attrs = candidate + consumed;
+    while (sscanf(attrs, "%63s %256s%n", name, value, &step) == 2) {
+        if (session->config.direct_tcp && !strcasecmp(name, "tcptype")) {
+            const char *expected = session->config.direct_tcp == RTC_ICE_TCP_ACTIVE ? "passive" : "active";
+            if (matched || strcasecmp(expected, value)) return RTC_EUNSUPPORTED;
+            matched = 1;
         }
-        if (!matched) return RTC_EPROTO;
-    } else if (strcasecmp(transport, "UDP")) return RTC_EUNSUPPORTED;
+        if (!strcasecmp(name, "ufrag")) strcpy(ufrag, value);
+        attrs += step;
+    }
+    if (session->config.direct_tcp && !matched) return RTC_EPROTO;
     endpoint.sin_family = AF_INET;
     endpoint.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, address, &endpoint.sin_addr) != 1) return RTC_EPROTO;
-    if (!session->local_sdp || !session->remote_ice.ufrag[0]) {
-        session->pending_peer = endpoint;
-        RTC_SESSION_LOG(session, RTC_LOG_DEBUG, "ice", "远端候选等待本地及远端 SDP");
-        return RTC_OK;
+    return queue_endpoint(session, &endpoint, ufrag, priority);
+}
+
+int rtc_ice_add_remote_candidate(rtc_session_t *session, const char *candidate)
+{
+    int rc = rtc_ice_queue_candidate(session, candidate);
+    return rc ? rc : rtc_ice_check_pending(session);
+}
+
+int rtc_ice_try_next(rtc_session_t *session)
+{
+    for (;;) {
+        struct rtc_ice_candidate *best = NULL;
+        for (size_t i = 0; i < session->candidate_count; ++i) {
+            struct rtc_ice_candidate *item = &session->candidates[i];
+            if (item->tried || (item->ufrag[0] && strcmp(item->ufrag, session->remote_ice.ufrag))) continue;
+            if (!best || item->priority > best->priority) best = item;
+        }
+        if (!best) return RTC_ENOTFOUND;
+        best->tried = 1;
+        int rc = session->config.direct_tcp ? rtc_ice_tcp_pair(session, &best->endpoint) :
+                                             rtc_ice_start_check(session, &best->endpoint);
+        if (!rc) return RTC_OK;
+        RTC_SESSION_LOG(session, RTC_LOG_DEBUG, "ice", "候选对启动失败 rc=%d", rc);
     }
-    return session->config.direct_tcp ? rtc_ice_tcp_pair(session, &endpoint) : rtc_ice_start_check(session, &endpoint);
 }
 
 int rtc_ice_check_pending(rtc_session_t *session)
 {
-    if (!session->local_sdp || !session->remote_ice.ufrag[0] || !session->pending_peer.sin_family)
-        return RTC_OK;
-    struct sockaddr_in peer = session->pending_peer;
-    session->pending_peer.sin_family = 0;
-    return session->config.direct_tcp ? rtc_ice_tcp_pair(session, &peer) : rtc_ice_start_check(session, &peer);
+    if (!session->local_sdp || !session->remote_ice.ufrag[0] || session->check_timer_fd >= 0 ||
+        session->pair_selected) return RTC_OK;
+    if (rtc_ice_try_next(session) == RTC_ENOTFOUND && session->remote_candidates_ended)
+        rtc_session_transition(session, RTC_SESSION_FAILED, "远端候选已用尽");
+    return RTC_OK;
 }

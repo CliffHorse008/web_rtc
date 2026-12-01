@@ -1,4 +1,5 @@
 #include "ice/rtc_srflx.h"
+#include "ice/rtc_ice.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -199,9 +200,7 @@ int rtc_srflx_response(rtc_session_t *s, const struct sockaddr_in *from, struct 
         snprintf(candidate, sizeof(candidate), "s%08x%08x 1 UDP 1694498815 %s %u typ srflx raddr %s rport %u",
                  ntohl(local.s_addr), ntohl(from->sin_addr.s_addr), mapped, m->mapped_port, base, s->ice_port);
         RTC_SESSION_LOG(s, RTC_LOG_INFO, "ice", "收集 srflx %s:%u base=%s:%u", mapped, m->mapped_port, base, s->ice_port);
-        if (s->callbacks.on_local_candidate)
-            s->callbacks.on_local_candidate(s, s->tracks ? s->tracks->mid : "0", 0, candidate,
-                                            s->callbacks.user_data);
+        if (s->config.ice_policy != RTC_ICE_POLICY_RELAY) rtc_ice_emit_candidate(s, candidate);
         return 1;
     }
     return 0;

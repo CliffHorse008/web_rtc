@@ -39,10 +39,11 @@ int rtc_ice_tcp_prepare(rtc_session_t *s)
 
 static void disconnected(rtc_session_t *s)
 {
-    rtc_ice_tcp_close(s);
+    rtc_tcp_close(s->direct_tcp);
+    s->direct_tcp = NULL;
+    s->tcp_expected.sin_family = 0;
     rtc_dtls_close(s);
-    rtc_ice_cancel_check(s);
-    rtc_session_transition(s, RTC_SESSION_FAILED, "ICE-TCP 连接结束");
+    rtc_ice_candidate_failed(s, "ICE-TCP 连接结束");
 }
 
 int rtc_ice_tcp_pair(rtc_session_t *s, const struct sockaddr_in *peer)

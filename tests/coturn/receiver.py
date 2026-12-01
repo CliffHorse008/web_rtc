@@ -25,6 +25,8 @@ async def receive_frame(peer):
     packets = 0
     while True:
         packet = await peer.recv()
+        if len(packet) >= 2 and 192 <= packet[1] <= 223:
+            continue  # Sender Report 与媒体复用 ICE 组件。
         version, flags, sequence, stamp, stream = struct.unpack("!BBHII", packet[:12])
         assert version == 128 and flags & 127 == 96
         if packets:
@@ -88,13 +90,14 @@ async def run(mode, device_pid, workdir):
             return next(line[len(prefix):] for line in offer if line.startswith(prefix))
         peer.remote_username = value("a=ice-ufrag:")
         peer.remote_password = value("a=ice-pwd:")
-        device = Candidate.from_sdp(value("a=candidate:"))
+        device = None if device_turn else Candidate.from_sdp(value("a=candidate:"))
         if mode == "srflx" or device_turn:
             mapped = Candidate.from_sdp((await process.stdout.readline()).decode().strip())
             assert (mapped.type, mapped.host) == (("relay", "10.77.1.1") if device_turn
                                                    else ("srflx", "10.77.2.1")), mapped
-            assert mapped.related_address == device.host and mapped.related_port > 0
-            if mode != "device-turn-tcp":
+            assert mapped.related_port > 0
+            if device:
+                assert mapped.related_address == device.host
                 assert mapped.related_port == device.port
             device = mapped
         await peer.add_remote_candidate(device)

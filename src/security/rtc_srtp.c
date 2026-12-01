@@ -48,6 +48,32 @@ int rtc_srtcp_rx_init(struct rtc_srtp_rx *rx, const uint8_t master[16], const ui
     return init_keys(&rx->keys, master, salt, 3);
 }
 
+int rtc_srtcp_tx_init(struct rtc_srtp_keys *tx, const uint8_t master[16], const uint8_t salt[14])
+{
+    return init_keys(tx, master, salt, 3);
+}
+
+int rtc_srtcp_seal(struct rtc_srtp_keys *tx, uint32_t index, uint8_t *packet, size_t length)
+{
+    if (length < 8 || index > 0x7fffffffu) return -1;
+    uint8_t iv[16] = {0}, stream[16] = {0}, tag[20];
+    size_t offset = 0;
+    memcpy(iv, tx->salt, 14);
+    for (unsigned i = 0; i < 4; ++i) {
+        iv[4+i] ^= packet[4+i];
+        iv[13-i] ^= (uint8_t)(index >> (8*i));
+    }
+    uint32_t wire_index = htonl(index | 0x80000000u);
+    memcpy(packet + length, &wire_index, sizeof(wire_index));
+    int rc = mbedtls_aes_crypt_ctr(&tx->aes, length - 8, &offset, iv, stream, packet + 8, packet + 8);
+    mbedtls_platform_zeroize(stream, sizeof(stream));
+    if (rc || mbedtls_md_hmac_reset(&tx->mac) ||
+        mbedtls_md_hmac_update(&tx->mac, packet, length + 4) ||
+        mbedtls_md_hmac_finish(&tx->mac, tag)) return -1;
+    memcpy(packet + length + 4, tag, 10);
+    return 0;
+}
+
 void rtc_srtp_keys_free(struct rtc_srtp_keys *tx)
 {
     mbedtls_aes_free(&tx->aes);

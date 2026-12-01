@@ -37,7 +37,7 @@ typedef enum {
 } rtc_role_t;
 
 /* 明文用于内部联调。标准拉流使用 DTLS-SRTP，通过宿主可信信令校验 SHA-256
- * 指纹，握手成功后才发送加密 RTP。预置密钥模式为预留接口。 */
+ * 指纹，握手成功后才发送加密 RTP。预共享模式用于自研对端的带外密钥交换。 */
 typedef enum {
     RTC_SECURITY_PLAINTEXT = 0,
     RTC_SECURITY_PRESHARED_SRTP = 1,
@@ -177,10 +177,15 @@ typedef struct {
 } rtc_session_config_t;
 
 typedef struct {
-    uint32_t key_epoch;
-    uint64_t valid_from_ms;
-    uint64_t valid_until_ms;
+    uint32_t key_epoch;       /* 同 Session 单调递增，每一代使用独立新密钥。 */
+    uint64_t valid_from_ms;   /* UNIX 毫秒，0 表示立即生效。未到时间返回 RTC_EAGAIN。 */
+    uint64_t valid_until_ms;  /* UNIX 毫秒，0 表示由宿主负责轮换。 */
 } rtc_srtp_key_info_t;
+
+typedef struct {
+    uint8_t key[16];
+    uint8_t salt[14];
+} rtc_srtp_master_t;
 
 /* Session 异步回调。回调在 Context 事件线程中执行，不应长时间阻塞。 */
 typedef struct {
@@ -199,7 +204,8 @@ typedef struct {
     /* Track 已经可以发送或暂时不可发送。 */
     void (*on_track_state_changed)(
         rtc_track_t *track, int ready, void *user_data);
-    /* 对端为已协商的视频轨发送 PLI，或宿主显式请求关键帧时触发。 */
+    /* 视频轨首次可发、对端发送 PLI 或宿主显式请求时触发。
+     * 宿主应通知该轨对应的编码器尽快输出关键帧。 */
     void (*on_need_keyframe)(rtc_track_t *track, void *user_data);
     /* 发生不可恢复错误。message 仅在回调期间有效。 */
     void (*on_error)(
@@ -311,6 +317,9 @@ int rtc_source_unregister(rtc_source_t *source);
 int rtc_source_get_info(rtc_source_t *source, rtc_source_info_t *info);
 
 /* 在 Context 驱动线程同步投递一个编码帧，timestamp_rate 必须大于零。
+ * 同步的音视频源使用同一采集时间原点，各轨以自己的 timestamp_rate 表示时间。
+ * 加密视频从关键帧起播。H.264 需提供 SPS/PPS，H.265 需提供 VPS/SPS/PPS。
+ * 可将 Annex-B 参数集放在 codec_config、单独配置帧或关键帧中，库会缓存补齐。
  * 返回后可复用 data。暂无可发送轨道或 TCP 发送队列已满时返回 RTC_EAGAIN。
  * TCP 队列以 RTP 包为单位，帧的部分分片可能已经投递。多会话中某一路失败时，
  * 其余会话可能已收到该帧，宿主应继续投递下一帧。 */
@@ -325,11 +334,17 @@ rtc_session_t *rtc_session_create(
 void rtc_session_close(rtc_session_t *session);
 void rtc_session_destroy(rtc_session_t *session);
 
-/* 为 Session 选择一路或多路媒体源。建立连接后增删源需要重新协商。 */
+/* 为 Session 选择一路或多路媒体源。可在首轮协商前添加，或在 Answerer
+ * 收到首个 Offer 后添加。已连接会话可通过重新建连更新媒体源选择。 */
 int rtc_session_add_source(
     rtc_session_t *session, rtc_source_t *source, rtc_track_t **track);
+/* Answerer 将媒体源绑定到远端 Offer 的指定 MID。可在收到 Offer 后选择。
+ * 用 rtc_session_add_source() 时，库按媒体格式匹配可用的媒体段。 */
+int rtc_session_add_source_for_mid(
+    rtc_session_t *session, rtc_source_t *source, const char *mid, rtc_track_t **track);
 int rtc_session_remove_track(rtc_session_t *session, rtc_track_t *track);
 const char *rtc_track_get_id(rtc_track_t *track);
+/* Answerer 生成 Answer 后可读取实际协商的远端 MID。返回值归 Track 所有。 */
 const char *rtc_track_get_mid(rtc_track_t *track);
 rtc_media_type_t rtc_track_get_media_type(rtc_track_t *track);
 int rtc_track_request_keyframe(rtc_track_t *track);
@@ -340,7 +355,7 @@ int rtc_session_set_remote_description(
     rtc_session_t *session, rtc_sdp_type_t type, const char *sdp);
 int rtc_session_create_answer(rtc_session_t *session);
 /* 传入远端 IPv4 候选。直连 TCP 模式要求 TCP 候选携带互补的 tcptype，
- * 其他模式接收 UDP 候选。SDP 未就绪时暂存最近一路候选，
+ * 其他模式接收 UDP 候选。SDP 未就绪时按当前代次缓存候选，
  * 双方描述就绪后异步执行认证检查，结果通过状态回调通知。 */
 int rtc_session_add_remote_candidate(
     rtc_session_t *session, const char *mid, int mline_index,
@@ -348,12 +363,19 @@ int rtc_session_add_remote_candidate(
 int rtc_session_end_remote_candidates(rtc_session_t *session);
 int rtc_session_restart_ice(rtc_session_t *session);
 
-/* 预留的自研对端密钥注入接口，当前返回 RTC_EUNSUPPORTED。 */
+/* 自研对端用可信信令带外交换密钥。在 Context 线程调用。
+ * 支持 RTC_SRTP_AES128_CM_SHA1_80。单密钥接口只启用发送方向。
+ * RTC_ENABLE_DTLS 裁掉后返回 RTC_EUNSUPPORTED。 */
 int rtc_session_set_srtp_key(
     rtc_session_t *session, rtc_srtp_profile_t profile,
     const uint8_t *master_key, size_t master_key_size,
     const uint8_t *master_salt, size_t master_salt_size,
     const rtc_srtp_key_info_t *key_info);
+/* 安装独立发送和接收密钥。tx 是设备发送方向，rx 是设备接收方向。
+ * 换钥在调用成功时生效，双方由宿主协调切换。可以令 rx 为 NULL，只启用发送。 */
+int rtc_session_set_srtp_keys(rtc_session_t *session, rtc_srtp_profile_t profile,
+                             const rtc_srtp_master_t *tx, const rtc_srtp_master_t *rx,
+                             const rtc_srtp_key_info_t *key_info);
 
 /* 读取当前 Session 的统计信息。 */
 int rtc_session_get_stats(

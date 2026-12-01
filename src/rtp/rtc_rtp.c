@@ -45,6 +45,26 @@ static size_t start_code(const uint8_t *data, size_t size, size_t *after)
     return size;
 }
 
+void rtc_rtp_parameter_sets(const uint8_t *data, size_t size, int hevc, rtc_nal_span_t sets[3])
+{
+    memset(sets, 0, 3 * sizeof(*sets));
+    if (!data || !size) return;
+    size_t pos;
+    size_t first = start_code(data, size, &pos);
+    if (first == size) pos = 0;
+    else if (first) return;
+    while (pos < size) {
+        size_t next;
+        size_t length = start_code(data + pos, size - pos, &next);
+        if (length >= (hevc ? 2u : 1u)) {
+            int kind = hevc ? ((data[pos] >> 1) & 63) - 32 : (data[pos] & 31) - 7;
+            if (kind >= 0 && kind < (hevc ? 3 : 2))
+                sets[kind] = (rtc_nal_span_t){data + pos, length};
+        }
+        pos += next;
+    }
+}
+
 static int video_nal(rtc_rtp_packetizer_config_t *cfg, const uint8_t *nal, size_t size,
                      int hevc, int last_nal, rtc_rtp_packet_cb cb, void *user)
 {

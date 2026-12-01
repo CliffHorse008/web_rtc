@@ -2,7 +2,7 @@
 
 嵌入式 Linux 设备端纯 C WebRTC 库。宿主提供已编码的 H.264、H.265、AAC 或 Opus 数据，库负责会话、信令、ICE、RTP/RTCP、DTLS-SRTP 和多路 Track。
 
-持续实施记录见 [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md)。其中区分了已通过测试的设备侧闭环、只有接口的模块和下一阶段实施顺序。
+首版设备侧能力、联调结果与目标板发布验收见 [实施记录](docs/IMPLEMENTATION_STATUS.md)。
 
 ## 构建和测试
 
@@ -24,9 +24,15 @@ ctest --test-dir build --output-on-failure
 
 ## 发送加密媒体
 
-创建会话时设置 `security_mode = RTC_SECURITY_DTLS_SRTP`。宿主通过可信信令交换 SDP 与候选，持续驱动 epoll。库按 Context 复用自签 P-256 证书，提名后按协商角色执行 DTLS 1.2，校验对端 SHA-256 指纹并派生 SRTP 密钥。状态进入 `RTC_SESSION_CONNECTED` 后即可向选定轨道投帧。当前支持 AES128_CM_HMAC_SHA1_80 的 RTP 收发与 SRTCP 接收。设备主动发送 SRTCP 报告和外部密钥注入仍待实现。
+创建会话时设置 `security_mode = RTC_SECURITY_DTLS_SRTP`。宿主通过可信信令交换 SDP 与候选，持续驱动 epoll。库按 Context 复用自签 P-256 证书，提名后按协商角色执行 DTLS 1.2，校验对端 SHA-256 指纹并派生 SRTP 密钥。状态进入 `RTC_SESSION_CONNECTED` 后即可向选定轨道投帧。加密收发使用 AES128_CM_HMAC_SHA1_80，发送端定期发出 SRTCP Sender Report 和 SDES CNAME。需要同步的轨道使用同一采集时间原点。
 
-`RTC_ENABLE_DTLS` 和 `RTC_ENABLE_TURN` 默认开启。配置 CMake 时可独立设为 `OFF`；裁掉 DTLS 后，创建 DTLS-SRTP 会话会返回 NULL。设备端只使用仓库内裁剪的 mbedTLS。标准接收端解码测试见 [联调说明](tests/coturn/README.md)。
+自研对端可选 `RTC_SECURITY_PRESHARED_SRTP`，通过可信信令带外交付双方独立的发送与接收密钥。使用 `rtc_session_set_srtp_keys()` 安装，双方同步切换更高的 epoch，每一代使用新的密钥与盐。
+
+`RTC_ENABLE_DTLS` 和 `RTC_ENABLE_TURN` 默认开启。配置 CMake 时可独立设为 `OFF`。裁掉 DTLS 后保留明文媒体模式。设备端只使用仓库内裁剪的 mbedTLS。标准接收端解码测试见 [联调说明](tests/coturn/README.md)。
+
+## 回应拉流 Offer
+
+用 `rtc_session_set_remote_description()` 设置对端 Offer。宿主可以用 `rtc_session_add_source_for_mid()` 将指定摄像头或麦克风绑定到相应的远端 MID，也可以用 `rtc_session_add_source()` 按媒体格式自动匹配。调用 `rtc_session_create_answer()` 后，Answer 继承对端媒体段顺序和协商出的 PT，未选中的媒体段以端口 0 拒绝。
 
 ## 将收到的包交给宿主
 
@@ -36,7 +42,7 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | `on_rtp_packet` | 每个入站 RTP 包的媒体类型、编码、远端 SSRC 和完整明文包，保留 CSRC、扩展与填充。宿主自行解包、组帧或转发 |
 | `on_rtcp_packet` | 整个 RTCP 数据报，复合包一起交付，宿主可读取接收报告等反馈 |
-| `on_need_keyframe` | 对端 PLI 指向的本地视频 Track，宿主据此通知对应编码器产生关键帧 |
+| `on_need_keyframe` | 首次可发或对端 PLI 指向的本地视频 Track，宿主通知对应编码器产生关键帧 |
 
 注册 RTP 回调后，设备在所选轨道上协商接收方向。只推流的宿主可保持该回调为空。接收回调在 Context 事件线程同步执行，异步处理须先复制数据。加密会话仅交付通过认证与防重放检查的包。
 

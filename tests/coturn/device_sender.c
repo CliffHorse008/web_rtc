@@ -139,6 +139,10 @@ static int stream(rtc_context_t *ctx, const uint8_t *au, size_t length, const ch
         rtc_session_add_remote_candidate(s, "v0", 0, line)) return 1;
     while (signals.current != RTC_SESSION_CONNECTED && signals.current != RTC_SESSION_FAILED)
         if (rtc_context_run_once(ctx, 500) < 0) return 1;
+    if (secure && signals.current == RTC_SESSION_CONNECTED) {
+        if (signals.pli != 1) return 1;
+        signals.pli = 0; /* 此后只统计对端请求。 */
+    }
     rtc_encoded_frame_t frame = {.data = au, .size = length, .timestamp_rate = 90000,
                                  .flags = RTC_FRAME_KEY};
     if (signals.current == RTC_SESSION_FAILED) {

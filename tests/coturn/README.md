@@ -42,3 +42,14 @@ RTC_TEST_DTLS=1 tests/coturn/run_media.sh
 设备分别记录 ICE 提名到密钥启用、会话创建到首个 SRTP 包的毫秒数。接收端另测提交 Answer 到 PyAV 交付首帧，包含接收抖动缓冲和解码时间。用例以 25 fps 重复投入同一个 IDR，避免接收端因缺少下一时间戳而一直保留首帧。
 
 安全用例在收到设备 H.264 首帧后，通过 aiortc 的真实 SRTP 上下文回送 H.264 和 Opus 格式的确定性 RTP 样包及针对设备视频 SSRC 的 SRTCP PLI。每种包先改动认证标签，再发送原包及其副本。测试设备使用公共回调校验包内容和目标 Track；成功时打印 `callback audio=1 video=1 rtcp_pli=1 keyframe=1`。音频验收口径为 RTP 包内容。
+
+## 首版多轨和其他编码
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=build/secure-test:build/test-tools python3 tests/coturn/v1_offer.py
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=build/secure-test:build/test-tools python3 tests/coturn/v1_codecs.py
+```
+
+`v1_offer.py` 由 aiortc 发出实际 Offer，验证双 H.264 加 Opus、仅后摄、前摄加音频三组选择。脚本验证 Answer 顺序、动态 PT、逐轨拒绝、两路不同画面、Opus 解码和每轨 SRTCP SR/SDES。各轨 SR 使用相同 NTP 时间，脚本核对从各轨首包到 SR 的媒体时间差。aiortc 1.9 的测试适配跳过端口为 0 的传输，已接受轨道经实际 ICE、DTLS 和 SRTP 建连。
+
+`v1_codecs.py` 使用独立 DTLS/SRTP 栈接收 H.265 和 AAC，重组 RTP 后用 FFmpeg 解码。H.265 对比 YUV 像素，AAC 对比 PCM。H.265 和 AAC 对端需支持对应 RTP 编码格式。

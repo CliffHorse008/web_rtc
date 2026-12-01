@@ -71,7 +71,7 @@ async def exchange(command, sample, expected, peer_role, tamper, args):
             relay = (await device.stdout.readline()).decode().strip()
             if " typ relay " not in relay:
                 raise ValueError("未取得设备 relay 候选")
-            offer = re.sub(r"^a=candidate:.*$", "a=candidate:" + relay + "\r", offer, flags=re.M)
+            offer = offer.replace("a=mid:v1\r\n", "a=mid:v1\r\na=candidate:" + relay + "\r\n")
         for kind in ("video", "audio"):
             pc.addTransceiver(kind, direction="sendrecv")
         await pc.setRemoteDescription(RTCSessionDescription(sdp=offer, type="offer"))

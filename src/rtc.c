@@ -6,6 +6,7 @@
 #include "ice/rtc_ice_tcp.h"
 #include "turn/rtc_turn.h"
 #include "ice/rtc_srflx.h"
+#include <mbedtls/platform_util.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -96,6 +97,7 @@ void rtc_context_destroy(rtc_context_t *context)
         free(source->id);
         free(source->name);
         free(source->codec_config);
+        rtc_source_free_parameter_sets(source);
         free(source->fmtp);
         free(source);
         source = next_source;
@@ -230,6 +232,11 @@ int rtc_source_register(
     if (!context || !config || !source || !config->source_id) {
         return RTC_EINVAL;
     }
+    if (context->config.max_sources) {
+        size_t count = 0;
+        for (rtc_source_t *existing = context->sources; existing; existing = existing->next) ++count;
+        if (count >= context->config.max_sources) return RTC_EBUSY;
+    }
     item = calloc(1, sizeof(*item));
     if (!item) {
         return RTC_ENOMEM;
@@ -299,6 +306,7 @@ int rtc_source_unregister(rtc_source_t *source)
             free(source->id);
             free(source->name);
             free(source->codec_config);
+            rtc_source_free_parameter_sets(source);
             free(source->fmtp);
             free(source);
             return RTC_OK;
@@ -323,17 +331,29 @@ rtc_session_t *rtc_session_create(
 {
     rtc_session_t *session;
     if (!context || !config || !callbacks || (unsigned)config->direct_tcp > RTC_ICE_TCP_PASSIVE ||
+        (unsigned)config->role > RTC_ROLE_ANSWERER ||
+        (unsigned)config->security_mode > RTC_SECURITY_DTLS_SRTP ||
         (config->direct_tcp && config->ice_policy == RTC_ICE_POLICY_RELAY) ||
         context->last_session_id == (UINT64_MAX >> RTC_EVENT_BITS)) {
         return NULL;
     }
 #ifndef RTC_ENABLE_DTLS
-    if (config->security_mode == RTC_SECURITY_DTLS_SRTP) return NULL;
+    if (config->security_mode != RTC_SECURITY_PLAINTEXT) return NULL;
 #endif
+    if (context->config.max_sessions) {
+        size_t count = 0;
+        for (rtc_session_t *existing = context->sessions; existing; existing = existing->next) ++count;
+        if (count >= context->config.max_sessions) return NULL;
+    }
     session = calloc(1, sizeof(*session));
     if (!session) {
         return NULL;
     }
+    uint8_t cname[RTC_STUN_TRANSACTION_ID_SIZE];
+    if (rtc_stun_generate_transaction_id(cname)) { free(session); return NULL; }
+    memcpy(session->rtcp_cname, "rtc-", 4);
+    for (size_t i = 0; i < sizeof(cname); ++i)
+        snprintf(session->rtcp_cname + 4 + 2*i, 3, "%02x", cname[i]);
     session->context = context;
     session->id = ++context->last_session_id;
     session->ice_fd = -1;
@@ -341,6 +361,7 @@ rtc_session_t *rtc_session_create(
     session->listen_fd = -1;
     session->gather_fd = -1;
     session->config = *config;
+    session->ice_controlling = config->role == RTC_ROLE_OFFERER;
     session->callbacks = *callbacks;
     session->state = RTC_SESSION_NEW;
     session->stats.session_create_ms = rtc_now_ms();
@@ -363,7 +384,6 @@ void rtc_session_close(rtc_session_t *session)
     while (track) {
         next = track->next;
         free(track->id);
-        free(track->mid);
         free(track);
         track = next;
     }
@@ -392,32 +412,39 @@ void rtc_session_destroy(rtc_session_t *session)
     }
 }
 
-int rtc_session_add_source(
-    rtc_session_t *session, rtc_source_t *source, rtc_track_t **track)
+int rtc_session_add_source_for_mid(
+    rtc_session_t *session, rtc_source_t *source, const char *mid, rtc_track_t **track)
 {
     rtc_track_t *item;
     char id[32];
-    char mid[32];
     if (!session || !source || !track || source->context != session->context) {
         return RTC_EINVAL;
     }
+    if (mid && (session->config.role != RTC_ROLE_ANSWERER || !rtc_sdp_valid_mid(mid)))
+        return RTC_EINVAL;
     if (session->state != RTC_SESSION_NEW &&
         session->state != RTC_SESSION_WAITING_REMOTE_DESCRIPTION) {
         return RTC_ESTATE;
     }
+    size_t count = 0;
+    for (rtc_track_t *existing = session->tracks; existing; existing = existing->next) {
+        if (mid && !strcmp(existing->requested_mid, mid)) return RTC_EBUSY;
+        ++count;
+    }
+    if (count >= RTC_SDP_MAX_MEDIA ||
+        (session->context->config.max_tracks_per_session &&
+         count >= session->context->config.max_tracks_per_session)) return RTC_EBUSY;
     item = calloc(1, sizeof(*item));
     if (!item) {
         return RTC_ENOMEM;
     }
     snprintf(id, sizeof(id), "%s-%u", source->id, session->next_track_index);
-    snprintf(mid, sizeof(mid), "%s%u",
+    snprintf(item->mid, sizeof(item->mid), "%s%u",
              source->info.media_type == RTC_MEDIA_VIDEO ? "v" : "a",
              session->next_track_index++);
     item->id = copy_string(id);
-    item->mid = copy_string(mid);
-    if (!item->id || !item->mid) {
-        free(item->id);
-        free(item->mid);
+    if (mid) strcpy(item->requested_mid, mid);
+    if (!item->id) {
         free(item);
         return RTC_ENOMEM;
     }
@@ -426,7 +453,6 @@ int rtc_session_add_source(
     int rc = rtc_track_init_sender(item);
     if (rc != RTC_OK) {
         free(item->id);
-        free(item->mid);
         free(item);
         return rc;
     }
@@ -436,6 +462,12 @@ int rtc_session_add_source(
                     item->mid, source->info.codec, source->info.clock_rate);
     *track = item;
     return RTC_OK;
+}
+
+int rtc_session_add_source(
+    rtc_session_t *session, rtc_source_t *source, rtc_track_t **track)
+{
+    return rtc_session_add_source_for_mid(session, source, NULL, track);
 }
 
 int rtc_session_remove_track(rtc_session_t *session, rtc_track_t *track)
@@ -448,7 +480,6 @@ int rtc_session_remove_track(rtc_session_t *session, rtc_track_t *track)
         if (*cursor == track) {
             *cursor = track->next;
             free(track->id);
-            free(track->mid);
             free(track);
             return RTC_OK;
         }
@@ -481,8 +512,9 @@ int rtc_session_create_offer(rtc_session_t *session)
     if (!session || session->config.role != RTC_ROLE_OFFERER) {
         return RTC_EINVAL;
     }
+    if (session->pair_selected) return RTC_ESTATE;
     result = rtc_ice_prepare(session);
-    if (result == RTC_OK) result = rtc_ice_gather_host_candidates(session);
+    if (result == RTC_OK && !session->host_candidate[0]) result = rtc_ice_gather_host_candidates(session);
     if (result != RTC_OK) return result;
     result = rtc_sdp_build_offer(session, &sdp);
     if (result != RTC_OK) {
@@ -503,53 +535,52 @@ int rtc_session_create_offer(rtc_session_t *session)
     return RTC_OK;
 }
 
-int rtc_session_set_remote_description(
-    rtc_session_t *session, rtc_sdp_type_t type, const char *sdp)
+static int apply_remote_description(rtc_session_t *session, rtc_sdp_type_t type,
+                                     const char *sdp, const rtc_sdp_remote_t *remote)
 {
-    rtc_sdp_remote_t remote;
-    int result;
-    if (!session || !sdp ||
-        (type != RTC_SDP_OFFER && type != RTC_SDP_ANSWER)) {
-        return RTC_EINVAL;
-    }
-    result = rtc_sdp_parse_remote(sdp, &remote);
-    if (result != RTC_OK) {
-        RTC_SESSION_LOG(session, RTC_LOG_WARN, "sdp", "远端 SDP 解析失败 rc=%d", result);
-        return result;
-    }
     RTC_SESSION_LOG(session, RTC_LOG_DEBUG, "sdp", "远端 %s 已解析 media=%zu",
-                    type == RTC_SDP_OFFER ? "Offer" : "Answer", remote.media_count);
+                    type == RTC_SDP_OFFER ? "Offer" : "Answer", remote->media_count);
     if (session->state == RTC_SESSION_CLOSED) return RTC_ESTATE;
+    if (type == RTC_SDP_ANSWER && !session->local_sdp) return RTC_ESTATE;
+    if (session->remote_sdp && !strcmp(session->remote_sdp, sdp)) return RTC_OK;
+    if (session->pair_selected && (type == RTC_SDP_OFFER ||
+        memcmp(&session->remote_ice, &remote->ice, sizeof(remote->ice)))) return RTC_ESTATE;
     int client = 0;
     if (session->config.security_mode == RTC_SECURITY_DTLS_SRTP) {
-        if ((type == RTC_SDP_ANSWER) != (session->config.role == RTC_ROLE_OFFERER) ||
-            !remote.dtls.has_pin || !remote.dtls.setup ||
-            (type == RTC_SDP_ANSWER && remote.dtls.setup == RTC_SETUP_ACTPASS)) return RTC_ESECURITY;
-        for (size_t i = 0; i < remote.media_count; ++i)
-            if (!remote.media[i].rejected && !remote.media[i].secure) return RTC_ESECURITY;
-        client = remote.dtls.setup != RTC_SETUP_ACTIVE;
+        if (type == RTC_SDP_ANSWER && remote->transport_index >= 0 &&
+            (!remote->dtls.has_pin || !remote->dtls.setup || remote->dtls.setup == RTC_SETUP_ACTPASS))
+            return RTC_ESECURITY;
+        if (type == RTC_SDP_ANSWER) {
+            for (size_t i = 0; i < remote->media_count; ++i)
+                if (!remote->media[i].rejected && !remote->media[i].secure) return RTC_ESECURITY;
+        }
+        client = remote->dtls.setup != RTC_SETUP_ACTIVE;
         /* 已经绑定的传输不可静默改换身份。新一代协商须先重启 ICE。 */
-        if (session->dtls && (memcmp(session->remote_fingerprint, remote.dtls.pin, 32) ||
+        if (session->dtls && (memcmp(session->remote_fingerprint, remote->dtls.pin, 32) ||
                               client != session->dtls_client)) return RTC_ESECURITY;
     }
-    if (session->remote_sdp && !strcmp(session->remote_sdp, sdp)) return RTC_OK;
     char *copy = strdup(sdp);
     if (!copy) return RTC_ENOMEM;
-    if (session->remote_sdp && memcmp(&session->remote_ice, &remote.ice, sizeof(remote.ice))) {
+    if (session->remote_sdp && memcmp(&session->remote_ice, &remote->ice, sizeof(remote->ice))) {
         rtc_dtls_close(session);
         rtc_ice_cancel_check(session);
         session->nominated_peer.sin_family = 0;
         session->check_succeeded = 0;
         session->stats.ice_connected_ms = 0;
+        session->remote_candidates_ended = 0;
+        for (size_t i = 0; i < session->candidate_count; ++i) session->candidates[i].tried = 0;
     }
     free(session->remote_sdp);
     session->remote_sdp = copy;
-    session->remote_ice = remote.ice;
+    session->remote_ice = remote->ice;
+    if (remote->ice_lite) session->ice_controlling = 1;
     session->dtls_client = client;
-    memcpy(session->remote_fingerprint, remote.dtls.pin, 32);
-    rtc_sdp_apply_tracks(session, &remote);
-    if (session->dtls && (session->state == RTC_SESSION_CONNECTED || session->state == RTC_SESSION_DTLS))
-        return RTC_OK;
+    memcpy(session->remote_fingerprint, remote->dtls.pin, 32);
+    if (type == RTC_SDP_ANSWER) {
+        rtc_sdp_apply_answer(session, remote);
+        rtc_sdp_queue_candidates(session, remote);
+    }
+    if (session->pair_selected) return RTC_OK;
     if (type == RTC_SDP_OFFER) {
         rtc_session_transition(session, RTC_SESSION_WAITING_REMOTE_DESCRIPTION, "已设置远端 Offer");
     } else {
@@ -558,24 +589,35 @@ int rtc_session_set_remote_description(
     return rtc_ice_check_pending(session);
 }
 
+int rtc_session_set_remote_description(
+    rtc_session_t *session, rtc_sdp_type_t type, const char *sdp)
+{
+    if (!session || !sdp || (type != RTC_SDP_OFFER && type != RTC_SDP_ANSWER) ||
+        ((type == RTC_SDP_ANSWER) != (session->config.role == RTC_ROLE_OFFERER))) return RTC_EINVAL;
+    /* 协商工作区随本次操作分配，避免几十个媒体段占用嵌入式线程栈。 */
+    rtc_sdp_remote_t *remote = malloc(sizeof(*remote));
+    if (!remote) return RTC_ENOMEM;
+    int result = rtc_sdp_parse_remote(sdp, remote);
+    if (!result) result = apply_remote_description(session, type, sdp, remote);
+    else RTC_SESSION_LOG(session, RTC_LOG_WARN, "sdp", "远端 SDP 解析失败 rc=%d", result);
+    free(remote);
+    return result;
+}
+
 int rtc_session_create_answer(rtc_session_t *session)
 {
-    rtc_sdp_remote_t remote;
     char *sdp = NULL;
     int result;
     if (!session || session->config.role != RTC_ROLE_ANSWERER ||
         !session->remote_sdp) {
         return RTC_ESTATE;
     }
-    result = rtc_sdp_parse_remote(session->remote_sdp, &remote);
-    if (result != RTC_OK) {
-        return result;
-    }
-    result = rtc_ice_prepare(session);
-    if (result == RTC_OK) result = rtc_ice_gather_host_candidates(session);
-    if (result != RTC_OK) return result;
-    rtc_sdp_apply_tracks(session, &remote);
-    result = rtc_sdp_build_answer(session, &remote, &sdp);
+    rtc_sdp_remote_t *remote = malloc(sizeof(*remote));
+    if (!remote) return RTC_ENOMEM;
+    result = rtc_sdp_parse_remote(session->remote_sdp, remote);
+    if (!result) result = rtc_sdp_build_answer(session, remote, &sdp);
+    if (!result) rtc_sdp_queue_candidates(session, remote);
+    free(remote);
     if (result != RTC_OK) {
         return result;
     }
@@ -584,7 +626,8 @@ int rtc_session_create_answer(rtc_session_t *session)
     session->stats.local_description_ms = rtc_now_ms();
     RTC_SESSION_LOG(session, RTC_LOG_DEBUG, "sdp", "本地 %s 已生成 bytes=%zu",
                     session->config.role == RTC_ROLE_OFFERER ? "Offer" : "Answer", strlen(sdp));
-    rtc_session_transition(session, RTC_SESSION_GATHERING, "本地候选已收集");
+    if (!session->pair_selected)
+        rtc_session_transition(session, RTC_SESSION_GATHERING, "本地候选已收集");
     result = rtc_ice_check_pending(session);
     if (result != RTC_OK) return result;
     if (session->callbacks.on_local_description) {
@@ -601,6 +644,7 @@ int rtc_session_add_remote_candidate(
     int result;
     (void)mid;
     if (!session || !candidate) return RTC_EINVAL;
+    if (session->state == RTC_SESSION_FAILED && !session->ice_prepared) return RTC_ESTATE;
     result = rtc_ice_prepare(session);
     if (result != RTC_OK) return result;
     result = rtc_ice_add_remote_candidate(session, candidate);
@@ -613,7 +657,9 @@ int rtc_session_add_remote_candidate(
 int rtc_session_end_remote_candidates(rtc_session_t *session)
 {
     if (!session) return RTC_EINVAL;
-    return RTC_OK;
+    if (session->state == RTC_SESSION_CLOSED) return RTC_ESTATE;
+    session->remote_candidates_ended = 1;
+    return rtc_ice_check_pending(session);
 }
 
 int rtc_session_restart_ice(rtc_session_t *session)
@@ -629,9 +675,12 @@ int rtc_session_restart_ice(rtc_session_t *session)
     memset(&session->remote_ice, 0, sizeof(session->remote_ice));
     memset(session->remote_fingerprint, 0, sizeof(session->remote_fingerprint));
     session->stats.dtls_connected_ms = 0;
+    session->candidate_mid[0] = '\0';
+    session->candidate_mline = 0;
+    session->ice_controlling = session->config.role == RTC_ROLE_OFFERER;
     result = rtc_ice_prepare(session);
     if (result != RTC_OK) return result;
-    result = rtc_ice_gather_host_candidates(session);
+    if (session->config.role == RTC_ROLE_OFFERER) result = rtc_ice_gather_host_candidates(session);
     if (result == RTC_OK) rtc_session_transition(session, RTC_SESSION_GATHERING, "本地候选已收集");
     return result;
 }
@@ -642,15 +691,25 @@ int rtc_session_set_srtp_key(
     const uint8_t *master_salt, size_t master_salt_size,
     const rtc_srtp_key_info_t *key_info)
 {
-    (void)session;
-    (void)profile;
-    (void)master_key;
-    (void)master_key_size;
-    (void)master_salt;
-    (void)master_salt_size;
-    (void)key_info;
+    rtc_srtp_master_t tx;
+    if (!master_key || !master_salt || master_key_size != sizeof(tx.key) ||
+        master_salt_size != sizeof(tx.salt)) return RTC_EINVAL;
+    memcpy(tx.key, master_key, sizeof(tx.key));
+    memcpy(tx.salt, master_salt, sizeof(tx.salt));
+    int rc = rtc_session_set_srtp_keys(session, profile, &tx, NULL, key_info);
+    mbedtls_platform_zeroize(&tx, sizeof(tx));
+    return rc;
+}
+
+#ifndef RTC_ENABLE_DTLS
+int rtc_session_set_srtp_keys(rtc_session_t *session, rtc_srtp_profile_t profile,
+                             const rtc_srtp_master_t *tx, const rtc_srtp_master_t *rx,
+                             const rtc_srtp_key_info_t *key_info)
+{
+    (void)session; (void)profile; (void)tx; (void)rx; (void)key_info;
     return RTC_EUNSUPPORTED;
 }
+#endif
 
 int rtc_session_get_stats(rtc_session_t *session, rtc_session_stats_t *stats)
 {

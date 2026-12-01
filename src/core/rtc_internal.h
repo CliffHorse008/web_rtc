@@ -14,6 +14,14 @@ typedef struct {
     char password[257];
 } rtc_ice_credentials_t;
 
+#define RTC_MAX_REMOTE_CANDIDATES 32
+struct rtc_ice_candidate {
+    struct sockaddr_in endpoint;
+    uint32_t priority;
+    int tried;
+    char ufrag[257];
+};
+
 struct rtc_source {
     struct rtc_context *context;
     char *id;
@@ -21,6 +29,10 @@ struct rtc_source {
     rtc_source_info_t info;
     uint8_t *codec_config;
     char *fmtp;
+    struct {
+        uint8_t *data;
+        size_t size;
+    } parameter_sets[3];
     struct rtc_source *next;
 };
 
@@ -28,11 +40,14 @@ struct rtc_track {
     rtc_session_t *session;
     rtc_source_t *source;
     char *id;
-    char *mid;
+    char mid[32], requested_mid[32];
+    uint8_t preferred_pt;
     int ready, notify_ready, receive_rtp, receive_pli;
     rtc_rtp_packetizer_config_t rtp;
     uint32_t timestamp_offset;
     uint64_t srtp_index;
+    uint32_t rtcp_index, sent_rtp_packets, sent_rtp_octets;
+    int sent_rtp, waiting_keyframe;
     struct rtc_track *next;
 };
 
@@ -45,6 +60,8 @@ struct rtc_session {
     uint32_t next_track_index;
     rtc_session_stats_t stats;
     struct rtc_dtls *dtls;
+    struct rtc_media_keys *media_keys;
+    uint32_t key_epoch;
     int dtls_client;
     uint8_t remote_fingerprint[32];
     char *local_sdp;
@@ -57,6 +74,10 @@ struct rtc_session {
     struct sockaddr_in tcp_peer;    /* TCP 传输连接对端，active 源端口由内核分配。 */
     struct sockaddr_in tcp_expected; /* 信令公布的候选。 */
     int check_timer_fd;
+    int ice_controlling, remote_candidates_ended, pair_selected;
+    uint64_t consent_received_ms, consent_next_ms;
+    struct rtc_ice_candidate candidates[RTC_MAX_REMOTE_CANDIDATES];
+    size_t candidate_count;
     struct rtc_turn *turn;
     int relay_check;          /* 当前被检查或已提名的本地路径。 */
     int need_relay;           /* 直连检查已触发中继回退。 */
@@ -72,6 +93,10 @@ struct rtc_session {
     char ice_ufrag[25];
     char ice_pwd[49];
     char host_candidate[256];
+    char candidate_mid[32];
+    int candidate_mline;
+    char rtcp_cname[29];
+    uint64_t rtcp_next_ms, media_capture_us, media_monotonic_us, media_ntp;
     struct sockaddr_storage remote_address;
     socklen_t remote_address_length;
     int has_remote_candidate;
@@ -81,7 +106,6 @@ struct rtc_session {
     int check_succeeded;
     int nominated_relay;
     struct sockaddr_in nominated_peer;
-    struct sockaddr_in pending_peer;
     uint8_t last_stun_transaction[12];
     struct rtc_session *next;
 };
@@ -116,6 +140,8 @@ static inline uint64_t rtc_event_tag(uint64_t id, unsigned kind)
 }
 
 int rtc_track_init_sender(rtc_track_t *track);
+unsigned rtc_track_clock_rate(const rtc_track_t *track);
+void rtc_source_free_parameter_sets(rtc_source_t *source);
 uint64_t rtc_now_ms(void);
 void rtc_session_transition(rtc_session_t *session, rtc_session_state_t next,
                             const char *reason);

@@ -1,5 +1,5 @@
 #include "media/rtc_receiver.h"
-#include "security/rtc_dtls.h"
+#include "security/rtc_media_keys.h"
 #include <arpa/inet.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,8 +29,8 @@ static void receive_rtp(rtc_session_t *s, uint8_t *p, size_t len)
         header += 4 + 4 * ((p[header+2] << 8) | p[header+3]);
         if (header > len) return;
     }
-    if (s->config.security_mode == RTC_SECURITY_DTLS_SRTP &&
-        rtc_dtls_open_rtp(s, p, header, &len)) {
+    if (s->config.security_mode != RTC_SECURITY_PLAINTEXT &&
+        rtc_media_open_rtp(s, p, header, &len)) {
         RTC_SESSION_LOG(s, RTC_LOG_DEBUG, "srtp", "忽略未通过认证或重放检查的 RTP");
         return;
     }
@@ -85,7 +85,7 @@ static rtc_session_t *find_connected(rtc_context_t *ctx, uint64_t id)
 static void receive_rtcp(rtc_session_t *s, uint8_t *p, size_t len)
 {
     if (!s->callbacks.on_rtcp_packet && !s->callbacks.on_need_keyframe) return;
-    if (s->config.security_mode == RTC_SECURITY_DTLS_SRTP && rtc_dtls_open_rtcp(s, p, &len)) {
+    if (s->config.security_mode != RTC_SECURITY_PLAINTEXT && rtc_media_open_rtcp(s, p, &len)) {
         RTC_SESSION_LOG(s, RTC_LOG_DEBUG, "srtcp", "忽略未通过认证或重放检查的 RTCP");
         return;
     }
@@ -122,8 +122,7 @@ void rtc_receive_media(rtc_session_t *s, const struct sockaddr_in *peer, int rel
     const struct sockaddr_in *expected = (const struct sockaddr_in *)&s->remote_address;
     if (s->state != RTC_SESSION_CONNECTED || !s->has_remote_candidate || relay != s->relay_check ||
         peer->sin_addr.s_addr != expected->sin_addr.s_addr || peer->sin_port != expected->sin_port ||
-        len < 2 || (packet[0] >> 6) != 2 ||
-        (s->config.security_mode != RTC_SECURITY_PLAINTEXT && s->config.security_mode != RTC_SECURITY_DTLS_SRTP)) return;
+        len < 2 || (packet[0] >> 6) != 2) return;
     if (packet[1] >= 192 && packet[1] <= 223) receive_rtcp(s, packet, len);
     else receive_rtp(s, packet, len);
 }

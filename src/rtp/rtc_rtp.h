@@ -3,6 +3,14 @@
 
 #include "rtc/rtc.h"
 
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+} rtc_nal_span_t;
+
+/* 输出 H.264 SPS/PPS 或 H.265 VPS/SPS/PPS，范围只在输入有效期间使用。 */
+void rtc_rtp_parameter_sets(const uint8_t *data, size_t size, int hevc, rtc_nal_span_t sets[3]);
+
 #include <stddef.h>
 #include <stdint.h>
 
