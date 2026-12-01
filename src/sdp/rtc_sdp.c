@@ -160,9 +160,9 @@ static int append_media(sdp_builder_t *builder, const rtc_track_t *track, const 
         if (result != RTC_OK) return result;
     }
     if (send) {
-        result = builder_append_format(builder, "a=msid:%s track-%08x\r\n"
+        result = builder_append_format(builder, "a=msid:%s %s\r\n"
                                        "a=ssrc:%u cname:%s\r\n",
-                                       track->session->rtcp_cname, track->rtp.ssrc,
+                                       track->msid_stream_id, track->msid_track_id,
                                        track->rtp.ssrc, track->session->rtcp_cname);
         if (result != RTC_OK) return result;
     }
@@ -177,14 +177,25 @@ static int build_common_header(sdp_builder_t *builder)
         "v=0\r\n"
         "o=- 0 0 IN IP4 0.0.0.0\r\n"
         "s=rtc-device\r\n"
-        "t=0 0\r\n");
+        "t=0 0\r\n"
+        "a=msid-semantic: WMS *\r\n");
+}
+
+static int valid_token(const char *value, size_t max_length)
+{
+    size_t length = strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                                  "!#$%&'*+-.^_`{|}~");
+    return length && length <= max_length && !value[length];
 }
 
 int rtc_sdp_valid_mid(const char *mid)
 {
-    size_t n = strlen(mid);
-    return n && n < 32 && strspn(mid, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-                                     "!#$%&'*+-.^_`{|}~") == n;
+    return valid_token(mid, 31);
+}
+
+int rtc_sdp_valid_msid(const char *id)
+{
+    return valid_token(id, 64);
 }
 
 /* 查找指定 PT 的属性。返回的范围借用本次解析的 SDP，截止在换行前。 */

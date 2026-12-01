@@ -41,6 +41,7 @@ struct rtc_track {
     rtc_source_t *source;
     char *id;
     char mid[32], requested_mid[32];
+    char msid_stream_id[65], msid_track_id[65];
     uint8_t preferred_pt;
     int ready, notify_ready, receive_rtp, receive_pli;
     rtc_rtp_packetizer_config_t rtp;

@@ -46,5 +46,6 @@ int rtc_sdp_parse_remote(const char *sdp, rtc_sdp_remote_t *remote);
 void rtc_sdp_apply_answer(rtc_session_t *session, const rtc_sdp_remote_t *remote);
 void rtc_sdp_queue_candidates(rtc_session_t *session, const rtc_sdp_remote_t *remote);
 int rtc_sdp_valid_mid(const char *mid);
+int rtc_sdp_valid_msid(const char *id);
 
 #endif

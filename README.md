@@ -34,6 +34,8 @@ ctest --test-dir build --output-on-failure
 
 用 `rtc_session_set_remote_description()` 设置对端 Offer。宿主可以用 `rtc_session_add_source_for_mid()` 将指定摄像头或麦克风绑定到相应的远端 MID，也可以用 `rtc_session_add_source()` 按媒体格式自动匹配。调用 `rtc_session_create_answer()` 后，Answer 继承对端媒体段顺序和协商出的 PT，未选中的媒体段以端口 0 拒绝。
 
+添加 Track 后，可在生成本地 Offer 或 Answer 前调用 `rtc_track_set_msid(track, "device-live", "camera-front")`，让发送轨在 SDP 中声明 `a=msid:device-live camera-front`。同一媒体流的摄像头和麦克风可以共用 `stream_id`，各自指定唯一的 `track_id`。
+
 ## 将收到的包交给宿主
 
 创建 Session 时将 `rtc_callbacks_t` 零初始化，再按需设置以下回调。已有宿主应使用更新后的头文件重新编译。

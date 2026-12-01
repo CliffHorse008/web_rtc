@@ -6,7 +6,12 @@ static void on_description(rtc_session_t *session, rtc_sdp_type_t type,
                            const char *sdp, void *user_data)
 {
     (void)session;
-    (void)user_data;
+    int *valid_msid = user_data;
+    *valid_msid = type == RTC_SDP_OFFER &&
+                  strstr(sdp, "a=msid-semantic: WMS *\r\n") &&
+                  strstr(sdp, "a=msid:device-live camera-front\r\n") &&
+                  strstr(sdp, "a=msid:rtc-") && strstr(sdp, " cname:rtc-") &&
+                  !strstr(sdp, "a=msid:temporary ");
     printf("description type=%d size=%zu\n", type, strlen(sdp));
 }
 
@@ -19,6 +24,7 @@ int main(void)
     rtc_context_t *context;
     rtc_source_t *source;
     rtc_track_t *track;
+    rtc_track_t *default_track;
     rtc_session_t *session;
 
     context = rtc_context_create(&context_config);
@@ -40,6 +46,8 @@ int main(void)
     session_config.rtcp_mux = 1;
     session_config.bundle = 1;
     callbacks.on_local_description = on_description;
+    int valid_msid = 0;
+    callbacks.user_data = &valid_msid;
     session = rtc_session_create(context, &session_config, &callbacks);
 #ifndef RTC_ENABLE_DTLS
     if (session) return 3;
@@ -48,7 +56,22 @@ int main(void)
 #endif
     if (!session) return 3;
     if (rtc_session_add_source(session, source, &track) != RTC_OK) return 4;
+    if (rtc_session_add_source(session, source, &default_track) != RTC_OK) return 4;
+    char stream_id[] = "device-live";
+    char track_id[] = "camera-front";
+    if (rtc_track_set_msid(track, stream_id, track_id) != RTC_OK) return 6;
+    stream_id[0] = 'X';
+    track_id[0] = 'X';
+    if (rtc_track_set_msid(track, "bad\r\na=inactive", "new") != RTC_EINVAL ||
+        rtc_track_set_msid(track, NULL, "new") != RTC_EINVAL ||
+        rtc_track_set_msid(default_track, "other-stream", "camera-front") != RTC_EBUSY) return 6;
+    char max_id[65];
+    memset(max_id, 'a', sizeof(max_id) - 1);
+    max_id[64] = '\0';
+    if (rtc_track_set_msid(default_track, "temporary", max_id) != RTC_OK ||
+        rtc_track_set_msid(default_track, NULL, NULL) != RTC_OK) return 6;
     if (rtc_session_create_offer(session) != RTC_OK) return 5;
+    if (!valid_msid || rtc_track_set_msid(track, "other", "new") != RTC_ESTATE) return 6;
 
     rtc_session_destroy(session);
     rtc_source_unregister(source);

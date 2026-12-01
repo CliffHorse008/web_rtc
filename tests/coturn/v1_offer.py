@@ -46,6 +46,7 @@ async def run(device, sources, selection):
         answer = (await process.stdout.readuntil(b"END\n"))[:-4].decode()
         parsed = SessionDescription.parse(answer)
         assert len(parsed.media) == len(offer.media)
+        track_ids = ("mic", "front", "rear")
         accepted = []
         for index, (media, offered) in enumerate(zip(parsed.media, offer.media)):
             assert media.kind == offered.kind and media.rtp.muxId == offered.rtp.muxId
@@ -53,9 +54,11 @@ async def run(device, sources, selection):
                 assert media.port != 0 and media.direction == "sendonly"
                 assert len(media.fmt) == 1 and media.fmt[0] in offered.fmt
                 assert len(media.ssrc) == 1 and media.ssrc[0].cname
+                assert media.msid == f"device-live {track_ids[index]}"
                 accepted.append(media)
             else:
                 assert media.port == 0 and media.direction == "inactive"
+                assert media.msid is None
         assert [media.rtp.muxId for media in accepted] == parsed.group[0].items
         assert parsed.group[0].items[0] == accepted[0].rtp.muxId
         assert all(not media.ice_candidates for media in parsed.media if media != accepted[0])
@@ -92,6 +95,7 @@ async def run(device, sources, selection):
             if not expected[index]:
                 assert transceiver.currentDirection == "inactive"
                 continue
+            assert transceiver.receiver.track.id == track_ids[index]
             frame = await transceiver.receiver.track.recv()
             if index == 0:
                 assert frame.sample_rate == 48000 and frame.samples == 960

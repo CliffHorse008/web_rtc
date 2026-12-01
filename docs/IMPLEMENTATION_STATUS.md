@@ -44,6 +44,8 @@ ctest --test-dir build --output-on-failure
 
 含加密路径的完整测试使用 `RTC_TEST_DTLS=1 tests/coturn/run_media.sh`，依赖安装、拓扑和命令见 [coturn 联调说明](../tests/coturn/README.md)。常规 CTest 可单独运行。
 
+宿主可在生成本地 Offer 或 Answer 前通过 `rtc_track_set_msid()` 设置发送轨的 SDP `stream_id` 和 `track_id`。Offer 冒烟测试覆盖配置值、默认值、非法输入和配置时机。独立对端的多轨 Answer 测试核对 SDP 及接收轨 ID。
+
 ## 首版发布前的目标板验收
 
 当前联调使用 x86_64 Linux。交付到目标板时，使用对应 Linux SDK 和 CMake toolchain 构建 `librtc.a`，接入实际编码器与宿主时钟。用真实接收端测发起拉流到首帧解码的 P50/P95，记录空闲与单路、多路拉流的 CPU、峰值内存和挂断前后的文件描述符数。

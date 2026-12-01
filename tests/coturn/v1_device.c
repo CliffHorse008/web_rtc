@@ -94,6 +94,7 @@ int main(int argc, char **argv)
         rtc_track_t *track;
         CHECK(!rtc_source_register(ctx, &source, &sources[i]));
         CHECK(!rtc_session_add_source_for_mid(session, sources[i], mids[i], &track));
+        CHECK(!rtc_track_set_msid(track, "device-live", ids[i]));
     }
     CHECK(!rtc_session_create_answer(session));
     for (unsigned i = 0; i < 120 && peer.state != RTC_SESSION_CONNECTED && peer.state != RTC_SESSION_FAILED; ++i)

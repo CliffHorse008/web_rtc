@@ -343,6 +343,13 @@ int rtc_session_add_source(
 int rtc_session_add_source_for_mid(
     rtc_session_t *session, rtc_source_t *source, const char *mid, rtc_track_t **track);
 int rtc_session_remove_track(rtc_session_t *session, rtc_track_t *track);
+/* 生成本地 Offer 或 Answer 前设置该轨的 SDP MSID，库复制两个字符串。
+ * 每个 ID 为 1 至 64 个 SDP token 字符。多轨可共用 stream_id，
+ * track_id 在同一会话内唯一。stream_id 为 "-" 表示不归属媒体流。
+ * 两个参数均为 NULL 时恢复默认 ID。已生成本地 SDP 时返回 RTC_ESTATE。 */
+int rtc_track_set_msid(rtc_track_t *track, const char *stream_id, const char *track_id);
+
+/* 返回库内部轨道 ID，供宿主管理 Track。 */
 const char *rtc_track_get_id(rtc_track_t *track);
 /* Answerer 生成 Answer 后可读取实际协商的远端 MID。返回值归 Track 所有。 */
 const char *rtc_track_get_mid(rtc_track_t *track);

@@ -456,6 +456,8 @@ int rtc_session_add_source_for_mid(
         free(item);
         return rc;
     }
+    strcpy(item->msid_stream_id, session->rtcp_cname);
+    snprintf(item->msid_track_id, sizeof(item->msid_track_id), "track-%08x", item->rtp.ssrc);
     item->next = session->tracks;
     session->tracks = item;
     RTC_SESSION_LOG(session, RTC_LOG_DEBUG, "media", "绑定媒体轨 mid=%s codec=%d clock_rate=%u",
@@ -485,6 +487,29 @@ int rtc_session_remove_track(rtc_session_t *session, rtc_track_t *track)
         }
     }
     return RTC_ENOTFOUND;
+}
+
+int rtc_track_set_msid(rtc_track_t *track, const char *stream_id, const char *track_id)
+{
+    if (!track || (stream_id == NULL) != (track_id == NULL)) return RTC_EINVAL;
+    rtc_session_t *session = track->session;
+    if (session->local_sdp) return RTC_ESTATE;
+
+    char default_track_id[sizeof("track-ffffffff")];
+    if (!stream_id) {
+        stream_id = session->rtcp_cname;
+        snprintf(default_track_id, sizeof(default_track_id), "track-%08x", track->rtp.ssrc);
+        track_id = default_track_id;
+    } else if (!rtc_sdp_valid_msid(stream_id) || !rtc_sdp_valid_msid(track_id)) {
+        return RTC_EINVAL;
+    }
+
+    for (const rtc_track_t *other = session->tracks; other; other = other->next) {
+        if (other != track && !strcmp(other->msid_track_id, track_id)) return RTC_EBUSY;
+    }
+    strcpy(track->msid_stream_id, stream_id);
+    strcpy(track->msid_track_id, track_id);
+    return RTC_OK;
 }
 
 const char *rtc_track_get_id(rtc_track_t *track) { return track ? track->id : NULL; }
